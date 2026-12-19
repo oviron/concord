@@ -91,6 +91,7 @@ pub(super) fn seal(
         public_key: server,
         short_id,
         support_x25519mlkem768: false,
+        client_version: None,
     };
     let random: [u8; 32] = message[6..38].try_into().unwrap();
     let (sealed, auth_key) = seal_reality(&options, client, &random, message, unix).unwrap();

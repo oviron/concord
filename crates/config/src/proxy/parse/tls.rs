@@ -50,8 +50,22 @@ pub(super) fn reality_opts(f: &mut Fields<'_>) -> R<Option<RealityOpts>> {
         public_key: r.req_string("public-key")?,
         short_id: r.string("short-id")?,
         support_x25519_mlkem768: r.boolean("support-x25519mlkem768")?,
+        client_version: r.string("client-version")?,
     };
     r.finish()?;
+    if !out.client_version.is_empty() {
+        let mut parts = out.client_version.split('.');
+        let ok = matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), Some(c), None)
+                if a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok() && c.parse::<u8>().is_ok()
+        );
+        if !ok {
+            return Err(Fail::Hard(ConfigError::new(
+                "invalid REALITY client-version",
+            )));
+        }
+    }
     if !out.public_key.is_empty() {
         let key = URL_SAFE_NO_PAD.decode(out.public_key.as_bytes());
         if key.map(|k| k.len()) != Ok(32) {

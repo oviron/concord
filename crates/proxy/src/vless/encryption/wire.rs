@@ -33,7 +33,7 @@ pub(super) const EXPIRED_NOISE_MAX: usize = 2279;
 #[cfg(feature = "server")]
 pub(super) const MIN_RECORD_BODY: usize = 17;
 #[cfg(feature = "server")]
-pub(super) const MAX_RECORD_BODY: usize = 17000;
+pub(super) const MAX_RECORD_BODY: usize = 16640;
 
 pub(super) struct PfsOffer;
 

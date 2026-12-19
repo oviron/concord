@@ -163,7 +163,7 @@ impl EncryptedRead {
         if matches!(self.state, ReadState::Header) {
             self.header = (&*wire).try_into().map_err(invalid)?;
             let length = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
-            if self.header[..3] != [23, 3, 3] || !(17..=17000).contains(&length) {
+            if self.header[..3] != [23, 3, 3] || !(17..=16640).contains(&length) {
                 self.invalidate();
                 return Err(invalid("invalid record header; new handshake needed"));
             }

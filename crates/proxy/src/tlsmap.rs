@@ -133,11 +133,15 @@ pub(crate) fn tls_options(
                     "REALITY is based on uTLS, please set a client-fingerprint",
                 ));
             }
-            Some(RealityOptions::parse(
-                &reality.public_key,
-                &reality.short_id,
-                reality.support_x25519_mlkem768,
-            )?)
+            let client_version = RealityOptions::parse_client_version(&reality.client_version)?;
+            Some(
+                RealityOptions::parse(
+                    &reality.public_key,
+                    &reality.short_id,
+                    reality.support_x25519_mlkem768,
+                )?
+                .with_client_version(client_version),
+            )
         }
         _ => None,
     };
@@ -339,6 +343,7 @@ mod tests {
                 public_key: "A".repeat(43),
                 short_id: "ab".into(),
                 support_x25519_mlkem768: false,
+                client_version: String::new(),
             }),
             ..TlsOpts::default()
         };
@@ -353,6 +358,7 @@ mod tests {
             public_key: "A".repeat(43),
             short_id: "ab".into(),
             support_x25519_mlkem768: false,
+            client_version: String::new(),
         };
         let mut tls = TlsOpts {
             reality: Some(reality),

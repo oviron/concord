@@ -160,6 +160,7 @@ async fn a_reality_client_gets_the_servers_handshake_in_dests_record_lengths() {
                 public_key,
                 short_id: SHORT_ID,
                 support_x25519mlkem768: false,
+                client_version: None,
             }),
             ..TlsOptions::default()
         },

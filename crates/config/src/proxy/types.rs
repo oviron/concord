@@ -48,6 +48,7 @@ pub struct RealityOpts {
     pub public_key: String,
     pub short_id: String,
     pub support_x25519_mlkem768: bool,
+    pub client_version: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

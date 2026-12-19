@@ -549,6 +549,7 @@ mod tests {
                     vector.shape,
                     ShareShape::DualStandaloneWins | ShareShape::HybridOnly
                 ),
+                client_version: None,
             };
             let (session_id, auth_key) = super::super::super::handshake::seal_reality(
                 &options,
@@ -566,6 +567,7 @@ mod tests {
                 public_key: [0u8; 32],
                 short_id,
                 support_x25519mlkem768: false,
+                client_version: None,
             };
             assert!(
                 super::super::super::handshake::seal_reality(
@@ -640,6 +642,7 @@ mod tests {
                 public_key: server_pub,
                 short_id,
                 support_x25519mlkem768: true,
+                client_version: None,
             },
             Some(crate::ClientFingerprint::Chrome),
             Vec::new(),

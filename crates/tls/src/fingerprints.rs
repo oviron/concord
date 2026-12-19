@@ -23,13 +23,14 @@ pub enum ClientFingerprint {
     Qq,
     Random,
     Chrome120,
+    Chrome155,
     Firefox120,
     Safari16,
     None,
 }
 
 impl ClientFingerprint {
-    pub const ALL: [ClientFingerprint; 13] = [
+    pub const ALL: [ClientFingerprint; 14] = [
         Self::Chrome,
         Self::Firefox,
         Self::Safari,
@@ -40,6 +41,7 @@ impl ClientFingerprint {
         Self::Qq,
         Self::Random,
         Self::Chrome120,
+        Self::Chrome155,
         Self::Firefox120,
         Self::Safari16,
         Self::None,
@@ -57,6 +59,7 @@ impl ClientFingerprint {
             Self::Qq => "qq",
             Self::Random => "random",
             Self::Chrome120 => "chrome120",
+            Self::Chrome155 => "chrome155",
             Self::Firefox120 => "firefox120",
             Self::Safari16 => "safari16",
             Self::None => "none",
@@ -85,6 +88,7 @@ impl ClientFingerprint {
         Some(match self {
             Self::Chrome => &CHROME,
             Self::Chrome120 => &CHROME_120,
+            Self::Chrome155 => &CHROME_155,
             Self::Firefox => &FIREFOX,
             Self::Firefox120 => &pinned::FIREFOX_120,
             Self::Safari => &SAFARI,
@@ -105,7 +109,7 @@ impl ClientFingerprint {
     /// reproducible; REALITY encodes its hello itself and ignores this.
     pub fn effective(self) -> (ClientFingerprint, Option<&'static str>) {
         match self {
-            Self::Chrome | Self::Chrome120 | Self::None => (self, Option::None),
+            Self::Chrome | Self::Chrome120 | Self::Chrome155 | Self::None => (self, Option::None),
             Self::Random => (self, Option::None),
             Self::Edge | Self::Qq => (
                 Self::Chrome120,
@@ -174,6 +178,7 @@ pub enum Ext {
     /// The codepoint differs between Chrome generations: 17513 and 17613.
     Alps(u16),
     EchGrease,
+    TrustAnchors,
     DelegatedCredentials,
     RecordSizeLimit,
     NextProtocolNegotiation,
@@ -337,6 +342,61 @@ pub static CHROME: FingerprintSpec = FingerprintSpec {
     ech_grease: Some(BORING_ECH),
 };
 
+const CHROME_155_SIGALGS: &[u16] = &[
+    GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+];
+
+const CHROME_155_EXTENSIONS: &[Ext] = &[
+    Ext::Grease,
+    Ext::ServerName,
+    Ext::ExtendedMasterSecret,
+    Ext::RenegotiationInfo,
+    Ext::SupportedGroups,
+    Ext::PointFormats,
+    Ext::SessionTicket,
+    Ext::Alpn,
+    Ext::StatusRequest,
+    Ext::SignatureAlgorithms,
+    Ext::Sct,
+    Ext::KeyShare,
+    Ext::PskModes,
+    Ext::SupportedVersions,
+    Ext::CompressCertificate,
+    Ext::Alps(17613),
+    Ext::TrustAnchors,
+    Ext::EchGrease,
+    Ext::Grease,
+];
+
+pub static CHROME_155: FingerprintSpec = FingerprintSpec {
+    name: "chrome155",
+    grease: true,
+    permute_extensions: true,
+    tls13: true,
+    cipher_suites: CHROME_CIPHERS,
+    extensions: CHROME_155_EXTENSIONS,
+    groups: &[
+        GREASE,
+        GROUP_X25519_MLKEM768,
+        GROUP_X25519,
+        GROUP_P256,
+        0x0018,
+    ],
+    key_shares: &[
+        KeyShareKind::Grease,
+        KeyShareKind::X25519MlKem768,
+        KeyShareKind::X25519,
+    ],
+    signature_algorithms: CHROME_155_SIGALGS,
+    delegated_credentials: &[],
+    versions: &[GREASE, TLS13, TLS12],
+    alpn: &["h2", "http/1.1"],
+    alps_protocols: &["h2"],
+    cert_compression: &[CERT_BROTLI],
+    record_size_limit: 0,
+    ech_grease: Some(BORING_ECH),
+};
+
 pub static CHROME_120: FingerprintSpec = FingerprintSpec {
     name: "chrome120",
     grease: true,
@@ -432,6 +492,11 @@ pub static QQ: FingerprintSpec = FingerprintSpec {
 };
 
 const FIREFOX_CIPHERS: &[u16] = &[
+    0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014, 0x009c,
+    0x009d, 0x002f, 0x0035,
+];
+
+const FIREFOX_120_CIPHERS: &[u16] = &[
     0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013,
     0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
 ];
@@ -454,6 +519,7 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
         Ext::RenegotiationInfo,
         Ext::SupportedGroups,
         Ext::PointFormats,
+        Ext::SessionTicket,
         Ext::Alpn,
         Ext::StatusRequest,
         Ext::DelegatedCredentials,
@@ -461,6 +527,7 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
         Ext::KeyShare,
         Ext::SupportedVersions,
         Ext::SignatureAlgorithms,
+        Ext::PskModes,
         Ext::RecordSizeLimit,
         Ext::CompressCertificate,
         Ext::EchGrease,
@@ -471,8 +538,6 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
         GROUP_P256,
         0x0018,
         0x0019,
-        0x0100,
-        0x0101,
     ],
     key_shares: &[
         KeyShareKind::X25519MlKem768,
@@ -487,8 +552,8 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
     cert_compression: &[CERT_ZLIB, CERT_BROTLI, CERT_ZSTD],
     record_size_limit: 0x4001,
     ech_grease: Some(EchGrease {
-        aeads: &[0x0001, 0x0003],
-        payload_lens: &[239],
+        aeads: &[0x0001],
+        payload_lens: &[240],
     }),
 };
 
