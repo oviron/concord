@@ -27,6 +27,7 @@ extern uint64_t concord_adopt_fd(int32_t fd);
 static JavaVM *g_vm = NULL;
 static pthread_key_t g_detach_key;
 static pthread_once_t g_detach_key_once = PTHREAD_ONCE_INIT;
+static bool g_detach_key_ready = false;
 static jclass g_platform_cls = NULL;
 static jmethodID g_protect_mid = NULL;
 static jmethodID g_resolve_uid_mid = NULL;
@@ -42,32 +43,31 @@ static void detach_thread_destructor(void *value) {
 }
 
 static void init_detach_key(void) {
-    pthread_key_create(&g_detach_key, detach_thread_destructor);
+    g_detach_key_ready = (pthread_key_create(&g_detach_key, detach_thread_destructor) == 0);
 }
 
 static JNIEnv *attach_daemon_with_cleanup(void) {
     if (!g_vm) return NULL;
+    pthread_once(&g_detach_key_once, init_detach_key);
+    if (!g_detach_key_ready) return NULL;
     JNIEnv *env = NULL;
     if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, &env, NULL) != JNI_OK) {
         return NULL;
     }
-    pthread_once(&g_detach_key_once, init_detach_key);
-    pthread_setspecific(g_detach_key, (void *)1);
+    if (pthread_setspecific(g_detach_key, (void *)1) != 0) {
+        (*g_vm)->DetachCurrentThread(g_vm);
+        return NULL;
+    }
     return env;
 }
 
-static JNIEnv *get_env(bool *did_attach) {
-    *did_attach = false;
+static JNIEnv *get_env(void) {
     if (!g_vm) return NULL;
     JNIEnv *env = NULL;
     jint rc = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
     if (rc == JNI_OK) return env;
     if (rc == JNI_EDETACHED) {
-        env = attach_daemon_with_cleanup();
-        if (env) {
-            *did_attach = true;
-            return env;
-        }
+        return attach_daemon_with_cleanup();
     }
     return NULL;
 }
@@ -85,22 +85,19 @@ static void on_core_thread_start(void *context) {
 
 static bool host_protect(void *context, int32_t fd) {
     if (!context || !g_protect_mid) return false;
-    bool attached = false;
-    JNIEnv *env = get_env(&attached);
+    JNIEnv *env = get_env();
     if (!env) return false;
     jboolean ok = (*env)->CallBooleanMethod(env, (jobject)context, g_protect_mid, (jint)fd);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         ok = JNI_FALSE;
     }
-    (void)attached;
     return ok == JNI_TRUE;
 }
 
 static int32_t host_resolve_uid(void *context, int32_t protocol, const char *source, const char *target) {
     if (!context || !g_resolve_uid_mid || !source || !target) return -1;
-    bool attached = false;
-    JNIEnv *env = get_env(&attached);
+    JNIEnv *env = get_env();
     if (!env) return -1;
     jint uid = -1;
     jstring jsrc = (*env)->NewStringUTF(env, source);
@@ -121,14 +118,12 @@ static int32_t host_resolve_uid(void *context, int32_t protocol, const char *sou
     }
     (*env)->DeleteLocalRef(env, jsrc);
     (*env)->DeleteLocalRef(env, jdst);
-    (void)attached;
     return (int32_t)uid;
 }
 
 static size_t host_resolve_package(void *context, int32_t uid, uint8_t *buffer, size_t capacity) {
     if (!context || !g_resolve_package_mid) return 0;
-    bool attached = false;
-    JNIEnv *env = get_env(&attached);
+    JNIEnv *env = get_env();
     if (!env) return 0;
     jstring jpkg = (jstring)(*env)->CallObjectMethod(env, (jobject)context, g_resolve_package_mid, (jint)uid);
     if ((*env)->ExceptionCheck(env)) {
@@ -149,24 +144,20 @@ static size_t host_resolve_package(void *context, int32_t uid, uint8_t *buffer, 
         }
         (*env)->DeleteLocalRef(env, jpkg);
     }
-    (void)attached;
     return out_len;
 }
 
 static void release_global_ref(void *context) {
     if (!context || !g_vm) return;
-    bool attached = false;
-    JNIEnv *env = get_env(&attached);
+    JNIEnv *env = get_env();
     if (env) {
         (*env)->DeleteGlobalRef(env, (jobject)context);
     }
-    (void)attached;
 }
 
 static bool deliver_callback(void *context, const uint8_t *data, size_t len) {
     if (!context || !g_on_message_mid) return false;
-    bool attached = false;
-    JNIEnv *env = get_env(&attached);
+    JNIEnv *env = get_env();
     if (!env) return false;
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
     if (!arr) {
@@ -187,7 +178,6 @@ static bool deliver_callback(void *context, const uint8_t *data, size_t len) {
         keep = JNI_FALSE;
     }
     (*env)->DeleteLocalRef(env, arr);
-    (void)attached;
     return keep == JNI_TRUE;
 }
 
@@ -195,12 +185,18 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_vm = vm;
     pthread_once(&g_detach_key_once, init_detach_key);
+    if (!g_detach_key_ready) {
+        return JNI_ERR;
+    }
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
     jclass p_local = (*env)->FindClass(env, "io/github/oviron/libconcord/PlatformHost");
-    if (!p_local) return JNI_ERR;
+    if (!p_local) {
+        clear_exception(env);
+        return JNI_ERR;
+    }
     jclass p_global = (jclass)(*env)->NewGlobalRef(env, p_local);
     (*env)->DeleteLocalRef(env, p_local);
     if (!p_global) {
@@ -208,9 +204,19 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_ERR;
     }
     jmethodID protect_mid = (*env)->GetMethodID(env, p_global, "protect", "(I)Z");
+    if (!protect_mid) {
+        clear_exception(env);
+        (*env)->DeleteGlobalRef(env, p_global);
+        return JNI_ERR;
+    }
     jmethodID uid_mid = (*env)->GetMethodID(env, p_global, "resolveUid", "(ILjava/lang/String;Ljava/lang/String;)I");
+    if (!uid_mid) {
+        clear_exception(env);
+        (*env)->DeleteGlobalRef(env, p_global);
+        return JNI_ERR;
+    }
     jmethodID pkg_mid = (*env)->GetMethodID(env, p_global, "resolvePackage", "(I)Ljava/lang/String;");
-    if (!protect_mid || !uid_mid || !pkg_mid) {
+    if (!pkg_mid) {
         clear_exception(env);
         (*env)->DeleteGlobalRef(env, p_global);
         return JNI_ERR;

@@ -18,6 +18,10 @@ use crate::tls13::wire::{
 pub(crate) const SESSION_ID_OFFSET: usize = 39;
 pub(crate) const SESSION_ID_LEN: usize = 32;
 
+// Chrome 155 trust_anchors TLS extension codepoint (draft-ietf-tls-trust-anchor-ids).
+const EXT_TRUST_ANCHORS: u16 = 0xca34;
+
+// Captured from oviron/utls v1.9.0-oviron.4 Chrome 155 preset.
 const CHROME_155_TRUST_ANCHORS: &[u8] = &[
     0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06, 0x05, 0x82,
     0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f,
@@ -365,7 +369,7 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
                 };
                 (EXT_ECH, grease_ech(ech.aeads, ech.payload_lens, self.rng))
             }
-            Ext::TrustAnchors => (0xca34, CHROME_155_TRUST_ANCHORS.to_vec()),
+            Ext::TrustAnchors => (EXT_TRUST_ANCHORS, CHROME_155_TRUST_ANCHORS.to_vec()),
             Ext::DelegatedCredentials => (
                 EXT_DELEGATED_CREDENTIALS,
                 encode_u16_vec(self.spec.delegated_credentials, GREASE)?,

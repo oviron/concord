@@ -109,7 +109,14 @@ impl ClientFingerprint {
     /// reproducible; REALITY encodes its hello itself and ignores this.
     pub fn effective(self) -> (ClientFingerprint, Option<&'static str>) {
         match self {
-            Self::Chrome | Self::Chrome120 | Self::Chrome155 | Self::None => (self, Option::None),
+            Self::Chrome | Self::Chrome120 | Self::None => (self, Option::None),
+            Self::Chrome155 => (
+                Self::Chrome,
+                Some(
+                    "chrome155 ML-DSA signature algorithms and trust_anchors are omitted on \
+                     BoringSSL backends; using chrome",
+                ),
+            ),
             Self::Random => (self, Option::None),
             Self::Edge | Self::Qq => (
                 Self::Chrome120,

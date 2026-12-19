@@ -17,20 +17,21 @@ pub struct RealityOptions {
 
 impl RealityOptions {
     pub fn parse_client_version(value: &str) -> Result<Option<[u8; 3]>, TlsError> {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
+        if value.is_empty() {
             return Ok(None);
         }
-        let mut parts = trimmed.split('.');
+        let mut parts = value.split('.');
+        let parse_octet = |part: &str| -> Result<u8, TlsError> {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(TlsError::Config("invalid reality client-version".into()));
+            }
+            part.parse::<u8>()
+                .map_err(|_| TlsError::Config("invalid reality client-version".into()))
+        };
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(a), Some(b), Some(c), None) => Ok(Some([
-                a.parse::<u8>()
-                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
-                b.parse::<u8>()
-                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
-                c.parse::<u8>()
-                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
-            ])),
+            (Some(a), Some(b), Some(c), None) => {
+                Ok(Some([parse_octet(a)?, parse_octet(b)?, parse_octet(c)?]))
+            }
             _ => Err(TlsError::Config("invalid reality client-version".into())),
         }
     }
@@ -118,5 +119,28 @@ mod tests {
         assert!(RealityOptions::parse(&key, "zz", false).is_err());
         assert!(RealityOptions::parse(&key, "0011223344556677ff", false).is_err());
         assert!(RealityOptions::parse("!!!", "", false).is_err());
+    }
+
+    #[test]
+    fn parse_client_version_accepts_strict_dotted_u8_triple() {
+        assert_eq!(RealityOptions::parse_client_version("").unwrap(), None);
+        assert_eq!(
+            RealityOptions::parse_client_version("1.8.2").unwrap(),
+            Some([1, 8, 2])
+        );
+        assert_eq!(
+            RealityOptions::parse_client_version("255.0.255").unwrap(),
+            Some([255, 0, 255])
+        );
+    }
+
+    #[test]
+    fn parse_client_version_rejects_signs_spaces_and_bad_shapes() {
+        for bad in ["+1.8.2", " 1.8.2", "1.8.2 ", "1.8", "1.8.2.3", "256.0.0", "1..2"] {
+            assert!(
+                RealityOptions::parse_client_version(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
