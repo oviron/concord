@@ -58,39 +58,49 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${{ env.NDK_VERSION }}"
 
+      - name: Install CA certificates
+        uses: ./.github/actions/ca-bundle
+
       - name: Build libconcord.so for arm64-v8a, armeabi-v7a, x86_64
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_PATH }}
+          CFLAGS: -DNDEBUG
+          CXXFLAGS: -DNDEBUG
+          BORING_BSSL_RUST_CPPLIB: c++_static
         run: |
           set -euo pipefail
-          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          HOST="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          TC="$HOST/bin"
+          SYSROOT="$HOST/sysroot"
           export PATH="$TC:$PATH"
           build_abi() {
             local rust_target="$1"
             local abi="$2"
-            local cc="$3"
+            local clang_prefix="$3"
+            local cc="$TC/${clang_prefix}${API_LEVEL}-clang"
             local ar="$TC/llvm-ar"
-            local env_triple
-            env_triple="$(echo "$rust_target" | tr '[:lower:]-' '[:upper:]_')"
+            local under="${rust_target//-/_}"
+            local upper="${under^^}"
             local rust_flags="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libconcord.so"
+            local toolchain="$RUNNER_TEMP/android-${abi}.toolchain.cmake"
+            printf 'set(ANDROID_ABI "%s")\nset(ANDROID_PLATFORM "android-%s")\ninclude("%s")\n' \
+              "$abi" "$API_LEVEL" "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" > "$toolchain"
             echo "=== Building $abi ($rust_target) ==="
             env \
-              "CC_${rust_target}=$TC/$cc" \
-              "CXX_${rust_target}=$TC/${cc}++" \
-              "AR_${rust_target}=$ar" \
-              "CARGO_TARGET_${env_triple}_LINKER=$TC/$cc" \
-              "CARGO_TARGET_${env_triple}_RUSTFLAGS=$rust_flags" \
-              "ANDROID_NDK=$ANDROID_NDK_HOME" \
-              "CMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-              "ANDROID_ABI=$abi" \
-              "ANDROID_PLATFORM=android-$API_LEVEL" \
+              "CC_${under}=$cc" \
+              "CXX_${under}=${cc}++" \
+              "AR_${under}=$ar" \
+              "CARGO_TARGET_${upper}_LINKER=$cc" \
+              "CARGO_TARGET_${upper}_RUSTFLAGS=$rust_flags" \
+              "CMAKE_TOOLCHAIN_FILE_${under}=$toolchain" \
+              "BINDGEN_EXTRA_CLANG_ARGS_${under}=--sysroot=${SYSROOT} --target=${clang_prefix}${API_LEVEL}" \
               cargo build --release --locked -p concord-android --target "$rust_target"
             mkdir -p "android/src/main/jniLibs/$abi"
             cp "target/$rust_target/release/libconcord.so" "android/src/main/jniLibs/$abi/libconcord.so"
           }
-          build_abi "aarch64-linux-android" "arm64-v8a" "aarch64-linux-android${API_LEVEL}-clang"
-          build_abi "armv7-linux-androideabi" "armeabi-v7a" "armv7a-linux-androideabi${API_LEVEL}-clang"
-          build_abi "x86_64-linux-android" "x86_64" "x86_64-linux-android${API_LEVEL}-clang"
+          build_abi "aarch64-linux-android" "arm64-v8a" "aarch64-linux-android"
+          build_abi "armv7-linux-androideabi" "armeabi-v7a" "armv7a-linux-androideabi"
+          build_abi "x86_64-linux-android" "x86_64" "x86_64-linux-android"
 
       - name: Build AAR
         run: |
