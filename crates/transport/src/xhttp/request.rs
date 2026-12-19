@@ -20,6 +20,7 @@ pub(crate) struct Built {
     pub method: String,
     pub host: String,
     pub path: String,
+    pub raw_base_query: String,
     pub query: BTreeMap<String, String>,
     pub headers: HeaderMap,
     cookies: Vec<(String, String)>,
@@ -35,6 +36,7 @@ impl Built {
             method: method.to_string(),
             host: host.to_string(),
             path,
+            raw_base_query: String::new(),
             query: BTreeMap::new(),
             headers,
             cookies,
@@ -47,7 +49,8 @@ impl Built {
     }
 
     fn raw_query(&self) -> String {
-        self.query
+        let generated = self
+            .query
             .iter()
             .map(|(k, v)| {
                 format!(
@@ -57,7 +60,12 @@ impl Built {
                 )
             })
             .collect::<Vec<_>>()
-            .join("&")
+            .join("&");
+        match (self.raw_base_query.is_empty(), generated.is_empty()) {
+            (true, _) => generated,
+            (false, true) => self.raw_base_query.clone(),
+            (false, false) => format!("{}&{generated}", self.raw_base_query),
+        }
     }
 
     pub fn path_and_query(&self) -> String {
@@ -110,30 +118,20 @@ pub(crate) struct RequestFactory {
     settings: Settings,
     browser: Browser,
     path: String,
-    base_query: Vec<(String, String)>,
-}
-
-fn parse_raw_query(raw: &str) -> Vec<(String, String)> {
-    raw.split('&')
-        .filter(|part| !part.is_empty())
-        .map(|part| match part.split_once('=') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (part.to_string(), String::new()),
-        })
-        .collect()
+    raw_base_query: String,
 }
 
 impl RequestFactory {
     pub fn new(opts: XhttpOptions, settings: Settings, browser: Browser) -> RequestFactory {
         let path = normalized_path(&opts, &settings);
         let (_, query) = split_path_query(&opts.path);
-        let base_query = query.map(parse_raw_query).unwrap_or_default();
+        let raw_base_query = query.unwrap_or_default().to_string();
         RequestFactory {
             opts,
             settings,
             browser,
             path,
-            base_query,
+            raw_base_query,
         }
     }
 
@@ -196,8 +194,8 @@ impl RequestFactory {
     }
 
     fn apply_base_query(&self, req: &mut Built) {
-        for (k, v) in &self.base_query {
-            req.query.insert(k.clone(), v.clone());
+        if !self.raw_base_query.is_empty() {
+            req.raw_base_query = self.raw_base_query.clone();
         }
     }
 
@@ -414,5 +412,14 @@ mod tests {
         let f = factory(opts);
         let req = f.stream_request("POST", "", true);
         assert_eq!(req.path_and_query(), "/a%20b/");
+    }
+
+    #[test]
+    fn preserves_base_query_verbatim_without_double_escaping() {
+        let mut opts = base();
+        opts.path = "/x?token=a%2Fb&tag=one&tag=two".into();
+        let f = factory(opts);
+        let req = f.stream_request("POST", "", true);
+        assert_eq!(req.path_and_query(), "/x/?token=a%2Fb&tag=one&tag=two");
     }
 }

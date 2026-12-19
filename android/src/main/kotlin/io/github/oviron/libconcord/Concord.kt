@@ -52,12 +52,12 @@ object Concord {
     fun isLoaded(): Boolean = loaded
 
     fun assertReady() {
-        check(loaded) {
+        if (!loaded) {
             throw IllegalStateException("Concord core is not loaded", lastError)
         }
     }
 
-    fun setPlatformHost(host: PlatformHost): Int {
+    fun setPlatformHost(host: PlatformHost?): Int {
         assertReady()
         return nativeSetPlatformHost(host)
     }
@@ -86,7 +86,7 @@ object Concord {
     private external fun nativeStart(): Int
 
     @JvmStatic
-    private external fun nativeSetPlatformHost(host: PlatformHost): Int
+    private external fun nativeSetPlatformHost(host: PlatformHost?): Int
 
     @JvmStatic
     private external fun nativeOpenCallback(callback: SessionCallback): Long
