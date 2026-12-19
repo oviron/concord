@@ -109,7 +109,9 @@ fn firefox_hello_matches_firefox_158() {
     let kinds: Vec<usize> = exts.iter().map(|(k, _, _)| *k).collect();
     assert_eq!(
         kinds,
-        vec![0, 23, 65281, 10, 11, 35, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037]
+        vec![
+            0, 23, 65281, 10, 11, 35, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037
+        ]
     );
     let (_, g_start, g_len) = exts.iter().find(|(k, _, _)| *k == 10).unwrap();
     let groups: Vec<u16> = (g_start + 2..g_start + g_len)

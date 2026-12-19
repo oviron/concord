@@ -34,7 +34,11 @@ pub(crate) struct AuthPayload {
 }
 
 impl AuthPayload {
-    pub(crate) fn for_client(unix: u64, short_id: [u8; 8], client_version: Option<[u8; 3]>) -> Self {
+    pub(crate) fn for_client(
+        unix: u64,
+        short_id: [u8; 8],
+        client_version: Option<[u8; 3]>,
+    ) -> Self {
         let [_, _, _, _, t4, t5, t6, t7] = unix.to_be_bytes();
         Self {
             version: client_version.unwrap_or(CLIENT_VERSION),
