@@ -109,6 +109,7 @@ async fn a_reality_client_is_served_past_the_handshake() {
                 public_key,
                 short_id: SHORT_ID,
                 support_x25519mlkem768: false,
+                client_version: None,
             }),
             ..TlsOptions::default()
         },

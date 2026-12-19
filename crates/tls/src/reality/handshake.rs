@@ -646,7 +646,10 @@ pub(super) fn seal_reality(
     let auth = SessionIdAuth::derive(x25519, &options.public_key, random)
         .ok_or_else(|| refused("auth key initialization failed"))?;
     let session_id = auth
-        .seal(AuthPayload::for_client(unix, options.short_id), hello)
+        .seal(
+            AuthPayload::for_client(unix, options.short_id, options.client_version),
+            hello,
+        )
         .ok_or_else(|| refused("session id seal"))?;
     Ok((session_id, auth.auth_key()))
 }
@@ -1160,6 +1163,7 @@ mod tests {
                     public_key,
                     short_id: [0; 8],
                     support_x25519mlkem768: false,
+                    client_version: None,
                 },
                 Some(fingerprint),
                 Vec::new(),
@@ -1224,6 +1228,7 @@ mod tests {
             public_key: [0u8; 32],
             short_id,
             support_x25519mlkem768: false,
+            client_version: None,
         };
         let err = seal_reality(&low_order_opts, &client_priv, &random, &hello, unix).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

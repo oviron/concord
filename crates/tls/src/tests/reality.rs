@@ -45,6 +45,7 @@ fn connector_with(
                 public_key: server.public_key,
                 short_id,
                 support_x25519mlkem768: mlkem,
+                client_version: None,
             }),
             tasks: Some(concord_common::Tasks::current(
                 Default::default(),
@@ -374,6 +375,7 @@ fn config_errors_do_not_need_a_network() {
             public_key: server.public_key,
             short_id: [0; 8],
             support_x25519mlkem768: false,
+            client_version: None,
         }),
         certificate: Some("x".into()),
         private_key: Some("y".into()),

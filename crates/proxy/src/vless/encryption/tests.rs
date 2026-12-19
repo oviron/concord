@@ -681,8 +681,8 @@ async fn valid_resumption_header_with_bad_aead_or_eof_keeps_ticket() {
 }
 
 #[tokio::test]
-async fn record_body_length_accepts_17_and_17000_and_rejects_adjacent_values() {
-    for size in [16u16, 17, 17000, 17001] {
+async fn record_body_length_accepts_17_and_16640_and_rejects_adjacent_values() {
+    for size in [16u16, 17, 16640, 16641] {
         let (near, mut far) = tokio::io::duplex(37);
         let session = record::Session {
             united: Arc::from(&b"united"[..]),
@@ -702,7 +702,7 @@ async fn record_body_length_accepts_17_and_17000_and_rejects_adjacent_values() {
         aead.seal(&mut wire, &[]).unwrap();
         let header = [23, 3, 3, size.to_be_bytes()[0], size.to_be_bytes()[1]];
         wire.extend_from_slice(&header);
-        let accepted = [17, 17000].contains(&size);
+        let accepted = [17, 16640].contains(&size);
         let expected: Vec<_> = (0..usize::from(size) - 16)
             .map(|i| (i % 251) as u8)
             .collect();

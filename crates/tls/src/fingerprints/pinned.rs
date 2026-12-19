@@ -1,5 +1,5 @@
 use super::{
-    APPLE_GROUPS, APPLE_SIGALGS, APPLE_VERSIONS, CERT_ZLIB, EchGrease, Ext, FIREFOX_CIPHERS,
+    APPLE_GROUPS, APPLE_SIGALGS, APPLE_VERSIONS, CERT_ZLIB, EchGrease, Ext, FIREFOX_120_CIPHERS,
     FIREFOX_DELEGATED_CREDENTIALS, FIREFOX_SIGALGS, FingerprintSpec, GREASE, GROUP_P256,
     GROUP_X25519, KeyShareKind,
 };
@@ -10,7 +10,7 @@ pub static FIREFOX_120: FingerprintSpec = FingerprintSpec {
     grease: false,
     permute_extensions: false,
     tls13: true,
-    cipher_suites: FIREFOX_CIPHERS,
+    cipher_suites: FIREFOX_120_CIPHERS,
     extensions: &[
         Ext::ServerName,
         Ext::ExtendedMasterSecret,

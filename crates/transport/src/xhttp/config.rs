@@ -115,11 +115,19 @@ fn normalize_key(explicit: &str, placement: &str, default_header: &str) -> Strin
     }
 }
 
+pub(crate) fn split_path_query(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (raw, None),
+    }
+}
+
 pub(crate) fn normalize_path(raw: &str, session_placement: &str, seq_placement: &str) -> String {
-    let mut path = if raw.is_empty() {
+    let (raw_path, _) = split_path_query(raw);
+    let mut path = if raw_path.is_empty() {
         "/".to_string()
     } else {
-        raw.to_string()
+        raw_path.to_string()
     };
     if !path.starts_with('/') {
         path.insert(0, '/');
@@ -144,6 +152,11 @@ pub(crate) struct Settings {
     pub data_placement: String,
     pub session_key: String,
     pub seq_key: String,
+    pub data_key: String,
+    pub padding_placement: String,
+    pub padding_key: String,
+    pub padding_header: String,
+    pub padding_method: String,
     pub method: String,
 }
 
@@ -171,6 +184,47 @@ impl Settings {
         let data_placement = PlacementRole::UplinkData.or_default(&opts.uplink_data_placement);
         let session_key = PlacementRole::Session.key(&opts.session_key, &session_placement);
         let seq_key = PlacementRole::Seq.key(&opts.seq_key, &seq_placement);
+        let data_key = if !opts.uplink_data_key.is_empty() {
+            opts.uplink_data_key.clone()
+        } else {
+            match data_placement.as_str() {
+                PLACEMENT_COOKIE => "x_data".to_string(),
+                PLACEMENT_HEADER | PLACEMENT_AUTO => "X-Data".to_string(),
+                _ => String::new(),
+            }
+        };
+        let (padding_placement, padding_key, padding_header, padding_method) =
+            if opts.x_padding_obfs_mode {
+                (
+                    if opts.x_padding_placement.is_empty() {
+                        PLACEMENT_QUERY_IN_HEADER.to_string()
+                    } else {
+                        opts.x_padding_placement.clone()
+                    },
+                    if opts.x_padding_key.is_empty() {
+                        "x_padding".to_string()
+                    } else {
+                        opts.x_padding_key.clone()
+                    },
+                    if opts.x_padding_header.is_empty() {
+                        "X-Padding".to_string()
+                    } else {
+                        opts.x_padding_header.clone()
+                    },
+                    if opts.x_padding_method.is_empty() {
+                        "repeat-x".to_string()
+                    } else {
+                        opts.x_padding_method.clone()
+                    },
+                )
+            } else {
+                (
+                    PLACEMENT_QUERY_IN_HEADER.to_string(),
+                    "x_padding".to_string(),
+                    "Referer".to_string(),
+                    String::new(),
+                )
+            };
         let uplink_chunk_size = {
             let range = Range::parse(&opts.uplink_chunk_size, Range::fixed(0))
                 .map_err(|e| invalid(format!("invalid uplink-chunk-size: {e}")))?;
@@ -187,10 +241,9 @@ impl Settings {
             }
         };
         let method = match opts.uplink_http_method.as_str() {
-            "" => "POST",
-            method => method,
-        }
-        .to_string();
+            "" => "POST".to_string(),
+            method => method.to_ascii_uppercase(),
+        };
         Ok(Settings {
             x_padding_bytes,
             sc_max_each_post_bytes,
@@ -201,6 +254,11 @@ impl Settings {
             data_placement,
             session_key,
             seq_key,
+            data_key,
+            padding_placement,
+            padding_key,
+            padding_header,
+            padding_method,
             method,
         })
     }

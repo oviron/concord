@@ -55,7 +55,7 @@ pub(crate) fn authenticates_once(
         .get_mut(id.clone())
         .into_iter()
         .for_each(|id| id.fill(0));
-    let session_id = auth.seal(AuthPayload::for_client(sent, short_id), &sealed)?;
+    let session_id = auth.seal(AuthPayload::for_client(sent, short_id, None), &sealed)?;
     if let Some(id) = sealed.get_mut(id) {
         id.copy_from_slice(&session_id);
     }

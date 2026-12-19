@@ -344,12 +344,13 @@ impl ReuseManager {
         });
     }
 
-    fn pick(&self, entries: &[Arc<Entry>], need: usize) -> Option<Arc<Entry>> {
+    fn pick(&self, entries: &[Arc<Entry>], need: usize, now: Instant) -> Option<Arc<Entry>> {
         let mut best: Option<&Arc<Entry>> = None;
         for entry in entries {
             if entry.closed.load(Ordering::SeqCst)
                 || entry.transport.is_dead()
                 || entry.spent()
+                || entry.expired(now)
                 || (self.max_concurrency > 0
                     && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
                         .is_ok_and(|n| n >= self.max_concurrency))
@@ -375,7 +376,7 @@ impl ReuseManager {
         let picked = if should_create {
             None
         } else {
-            self.pick(&entries, need)
+            self.pick(&entries, need, now)
         };
         let reused = picked.is_some();
         let entry = picked.unwrap_or_else(|| {
@@ -599,8 +600,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_transport_still_on_loan_takes_another_lease() {
-        let (manager, _) = manager(XhttpReuse::default());
+    async fn an_expired_transport_still_on_loan_is_not_reused() {
+        let (manager, made) = manager(XhttpReuse::default());
         let expired = Arc::new(Entry {
             open_usage: AtomicI32::new(1),
             unreusable_at: Instant::now().checked_sub(Duration::from_secs(1)),
@@ -608,7 +609,8 @@ mod tests {
         });
         lock(&manager.entries).push(expired.clone());
         let lease = manager.lease(1);
-        assert!(Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert!(!Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -7,7 +7,6 @@ use super::hello::reality_hello;
 use crate::fingerprints::{ClientFingerprint, GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::{RealityOptions, TlsConnector, TlsOptions, TrustStore};
 
-const FIREFOX_148: &str = include_str!("data/utls-firefox-148.hex");
 const SAFARI_26_3: &str = include_str!("data/utls-safari-26.3.hex");
 
 fn u16_at(bytes: &[u8], at: usize) -> usize {
@@ -96,11 +95,34 @@ fn fixture(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn firefox_hello_matches_utls_firefox_148() {
+fn firefox_hello_matches_firefox_158() {
+    let hello = reality_hello(ClientFingerprint::Firefox, true);
+    let cs_len = u16_at(&hello, 71);
+    assert_eq!(cs_len, 15 * 2);
+    let ciphers: Vec<u16> = (73..73 + cs_len)
+        .step_by(2)
+        .map(|at| u16_at(&hello, at) as u16)
+        .collect();
+    assert!(!ciphers.contains(&0xc00a) && !ciphers.contains(&0xc009));
+
+    let exts = extensions(&hello);
+    let kinds: Vec<usize> = exts.iter().map(|(k, _, _)| *k).collect();
     assert_eq!(
-        hex::encode(normalised(reality_hello(ClientFingerprint::Firefox, true))),
-        hex::encode(normalised(fixture(FIREFOX_148)))
+        kinds,
+        vec![0, 23, 65281, 10, 11, 35, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037]
     );
+    let (_, g_start, g_len) = exts.iter().find(|(k, _, _)| *k == 10).unwrap();
+    let groups: Vec<u16> = (g_start + 2..g_start + g_len)
+        .step_by(2)
+        .map(|at| u16_at(&hello, at) as u16)
+        .collect();
+    assert_eq!(groups, vec![0x11ec, 0x001d, 0x0017, 0x0018, 0x0019]);
+
+    let (_, ech_start, ech_len) = exts.iter().find(|(k, _, _)| *k == 0xfe0d).unwrap();
+    assert_eq!(u16_at(&hello, ech_start + 3), 1);
+    let enc_len = u16_at(&hello, ech_start + 6);
+    assert_eq!(u16_at(&hello, ech_start + 8 + enc_len), 240);
+    assert_eq!(*ech_len, 10 + enc_len + 240);
 }
 
 #[test]
@@ -120,6 +142,7 @@ async fn hello_on_the_wire(fingerprint: ClientFingerprint) -> Vec<u8> {
                 public_key: [9; 32],
                 short_id: [0; 8],
                 support_x25519mlkem768: true,
+                client_version: None,
             }),
             ..TlsOptions::default()
         },

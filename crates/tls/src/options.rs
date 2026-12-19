@@ -12,9 +12,34 @@ pub struct RealityOptions {
     pub public_key: [u8; 32],
     pub short_id: [u8; REALITY_SHORT_ID_LEN],
     pub support_x25519mlkem768: bool,
+    pub client_version: Option<[u8; 3]>,
 }
 
 impl RealityOptions {
+    pub fn parse_client_version(value: &str) -> Result<Option<[u8; 3]>, TlsError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = trimmed.split('.');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(c), None) => Ok(Some([
+                a.parse::<u8>()
+                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
+                b.parse::<u8>()
+                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
+                c.parse::<u8>()
+                    .map_err(|_| TlsError::Config("invalid reality client-version".into()))?,
+            ])),
+            _ => Err(TlsError::Config("invalid reality client-version".into())),
+        }
+    }
+
+    pub fn with_client_version(mut self, client_version: Option<[u8; 3]>) -> Self {
+        self.client_version = client_version;
+        self
+    }
+
     /// `public_key` is unpadded base64url and `short_id` is up to eight bytes
     /// of hex, left-aligned and zero padded, as in `reality-opts`.
     pub fn parse(
@@ -44,6 +69,7 @@ impl RealityOptions {
             public_key,
             short_id,
             support_x25519mlkem768,
+            client_version: None,
         })
     }
 }

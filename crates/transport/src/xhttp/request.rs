@@ -8,6 +8,7 @@ use super::browser::Browser;
 use super::config::{
     Draw, PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
     PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER, Settings, XhttpOptions, normalized_path,
+    split_path_query,
 };
 use super::padding;
 use crate::http1::{HeaderMap, escape_path, query_escape};
@@ -109,16 +110,30 @@ pub(crate) struct RequestFactory {
     settings: Settings,
     browser: Browser,
     path: String,
+    base_query: Vec<(String, String)>,
+}
+
+fn parse_raw_query(raw: &str) -> Vec<(String, String)> {
+    raw.split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (part.to_string(), String::new()),
+        })
+        .collect()
 }
 
 impl RequestFactory {
     pub fn new(opts: XhttpOptions, settings: Settings, browser: Browser) -> RequestFactory {
         let path = normalized_path(&opts, &settings);
+        let (_, query) = split_path_query(&opts.path);
+        let base_query = query.map(parse_raw_query).unwrap_or_default();
         RequestFactory {
             opts,
             settings,
             browser,
             path,
+            base_query,
         }
     }
 
@@ -137,16 +152,10 @@ impl RequestFactory {
 
     fn apply_padding(&self, req: &mut Built) {
         let length = self.settings.x_padding_bytes.rand();
-        let (placement, key, header, method) = if self.opts.x_padding_obfs_mode {
-            (
-                self.opts.x_padding_placement.as_str(),
-                self.opts.x_padding_key.as_str(),
-                self.opts.x_padding_header.as_str(),
-                self.opts.x_padding_method.as_str(),
-            )
-        } else {
-            (PLACEMENT_QUERY_IN_HEADER, "x_padding", "Referer", "")
-        };
+        let placement = self.settings.padding_placement.as_str();
+        let key = self.settings.padding_key.as_str();
+        let header = self.settings.padding_header.as_str();
+        let method = self.settings.padding_method.as_str();
         let value = padding::generate(method, length);
         match placement {
             PLACEMENT_HEADER => req.headers.set(header, &value),
@@ -186,6 +195,12 @@ impl RequestFactory {
         }
     }
 
+    fn apply_base_query(&self, req: &mut Built) {
+        for (k, v) in &self.base_query {
+            req.query.insert(k.clone(), v.clone());
+        }
+    }
+
     /// `FillStreamRequest` / `FillDownloadRequest`: `streaming_body` is true for the
     /// uploads that carry a body.
     pub fn stream_request(&self, method: &str, session: &str, streaming_body: bool) -> Built {
@@ -195,6 +210,7 @@ impl RequestFactory {
             self.path.clone(),
             self.base_headers(),
         );
+        self.apply_base_query(&mut req);
         self.apply_padding(&mut req);
         self.apply_meta(&mut req, session, "");
         if streaming_body && !self.opts.no_grpc_header {
@@ -218,6 +234,7 @@ impl RequestFactory {
             self.path.clone(),
             self.base_headers(),
         );
+        self.apply_base_query(&mut req);
         let mut body = Vec::new();
         if placement == PLACEMENT_BODY || placement == PLACEMENT_AUTO {
             body = data;
@@ -225,12 +242,12 @@ impl RequestFactory {
             let encoded = URL_SAFE_NO_PAD.encode(data);
             for (idx, chunk) in self.chunks(&encoded).into_iter().enumerate() {
                 req.headers
-                    .set(&format!("{}-{idx}", self.opts.uplink_data_key), &chunk);
+                    .set(&format!("{}-{idx}", self.settings.data_key), &chunk);
             }
         } else if placement == PLACEMENT_COOKIE {
             let encoded = URL_SAFE_NO_PAD.encode(data);
             for (idx, chunk) in self.chunks(&encoded).into_iter().enumerate() {
-                req.add_cookie(&format!("{}_{idx}", self.opts.uplink_data_key), &chunk);
+                req.add_cookie(&format!("{}_{idx}", self.settings.data_key), &chunk);
             }
         }
         self.apply_padding(&mut req);
