@@ -102,28 +102,33 @@ jobs:
           build_abi "armv7-linux-androideabi" "armeabi-v7a" "armv7a-linux-androideabi"
           build_abi "x86_64-linux-android" "x86_64" "x86_64-linux-android"
 
-      - name: Build AAR
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          cd android
-          ./gradlew :assembleRelease "-PlibVersion=$VERSION" --no-daemon
-
-      - name: Package release assets
+      - name: Compute version
+        id: version
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
             TAG="v0.0.0-dispatch.${GITHUB_RUN_NUMBER}"
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build AAR
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew :assembleRelease "-PlibVersion=${{ steps.version.outputs.version }}" --no-daemon
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.version.outputs.tag }}"
           AAR="libconcord-android-${TAG}.aar"
           mkdir -p dist
           cp android/build/outputs/aar/libconcord-android-release.aar "dist/$AAR"
           cd dist
-          sha256sum "$AAR" > "$AAR.sha256"
           sha256sum "$AAR" > SHA256SUMS
-          SHA="$(cut -d' ' -f1 "$AAR.sha256")"
+          SHA="$(cut -d' ' -f1 SHA256SUMS)"
           jq -n \
             --arg w "$TAG" \
             --arg cv "$TAG" \

@@ -55,10 +55,15 @@ pub(super) fn reality_opts(f: &mut Fields<'_>) -> R<Option<RealityOpts>> {
     r.finish()?;
     if !out.client_version.is_empty() {
         let mut parts = out.client_version.split('.');
+        let is_u8_digits = |part: &str| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u8>().is_ok()
+        };
         let ok = matches!(
             (parts.next(), parts.next(), parts.next(), parts.next()),
             (Some(a), Some(b), Some(c), None)
-                if a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok() && c.parse::<u8>().is_ok()
+                if is_u8_digits(a) && is_u8_digits(b) && is_u8_digits(c)
         );
         if !ok {
             return Err(Fail::Hard(ConfigError::new(

@@ -160,6 +160,41 @@ pub(crate) struct Settings {
     pub method: String,
 }
 
+pub(crate) fn default_uplink_data_key(configured: &str, placement: &str) -> String {
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    match placement {
+        PLACEMENT_COOKIE => "x_data".to_string(),
+        PLACEMENT_HEADER | PLACEMENT_AUTO => "X-Data".to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn default_padding_placement(configured: &str) -> String {
+    if configured.is_empty() {
+        PLACEMENT_QUERY_IN_HEADER.to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
+pub(crate) fn default_padding_key(configured: &str) -> String {
+    if configured.is_empty() {
+        "x_padding".to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
+pub(crate) fn default_padding_header(configured: &str) -> String {
+    if configured.is_empty() {
+        "X-Padding".to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
 impl Settings {
     pub fn resolve(opts: &XhttpOptions) -> io::Result<Settings> {
         let x_padding_bytes = Range::parse(&opts.x_padding_bytes, X_PADDING_BYTES)
@@ -184,33 +219,13 @@ impl Settings {
         let data_placement = PlacementRole::UplinkData.or_default(&opts.uplink_data_placement);
         let session_key = PlacementRole::Session.key(&opts.session_key, &session_placement);
         let seq_key = PlacementRole::Seq.key(&opts.seq_key, &seq_placement);
-        let data_key = if !opts.uplink_data_key.is_empty() {
-            opts.uplink_data_key.clone()
-        } else {
-            match data_placement.as_str() {
-                PLACEMENT_COOKIE => "x_data".to_string(),
-                PLACEMENT_HEADER | PLACEMENT_AUTO => "X-Data".to_string(),
-                _ => String::new(),
-            }
-        };
+        let data_key = default_uplink_data_key(&opts.uplink_data_key, &data_placement);
         let (padding_placement, padding_key, padding_header, padding_method) =
             if opts.x_padding_obfs_mode {
                 (
-                    if opts.x_padding_placement.is_empty() {
-                        PLACEMENT_QUERY_IN_HEADER.to_string()
-                    } else {
-                        opts.x_padding_placement.clone()
-                    },
-                    if opts.x_padding_key.is_empty() {
-                        "x_padding".to_string()
-                    } else {
-                        opts.x_padding_key.clone()
-                    },
-                    if opts.x_padding_header.is_empty() {
-                        "X-Padding".to_string()
-                    } else {
-                        opts.x_padding_header.clone()
-                    },
+                    default_padding_placement(&opts.x_padding_placement),
+                    default_padding_key(&opts.x_padding_key),
+                    default_padding_header(&opts.x_padding_header),
                     if opts.x_padding_method.is_empty() {
                         "repeat-x".to_string()
                     } else {

@@ -385,20 +385,21 @@ pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &XhttpServerOptions)
             return query_get(req.raw_query, "x_padding");
         }
     }
-    let key = &cfg.x_padding_key;
-    let header = &cfg.x_padding_header;
-    if let Some(val) = req.cookie(key).filter(|v| !v.is_empty()) {
+    let key = crate::xhttp::config::default_padding_key(&cfg.x_padding_key);
+    let header = crate::xhttp::config::default_padding_header(&cfg.x_padding_header);
+    let placement = crate::xhttp::config::default_padding_placement(&cfg.x_padding_placement);
+    if let Some(val) = req.cookie(&key).filter(|v| !v.is_empty()) {
         return val.to_vec();
     }
-    if let Some(hv) = req.header(header).filter(|v| !v.is_empty()) {
-        if cfg.x_padding_placement == PLACEMENT_HEADER {
+    if let Some(hv) = req.header(&header).filter(|v| !v.is_empty()) {
+        if placement == PLACEMENT_HEADER {
             return hv.to_vec();
         }
-        if let Some(val) = url_query_get(hv, key) {
+        if let Some(val) = url_query_get(hv, &key) {
             return val;
         }
     }
-    query_get(req.raw_query, key)
+    query_get(req.raw_query, &key)
 }
 
 pub(crate) fn extract_meta(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> (Vec<u8>, Vec<u8>) {
@@ -463,7 +464,7 @@ pub(crate) fn extract_header_cookie_payload(
     let max_bytes = cfg.sc_max_each_post_bytes.max();
     let max_b64 = max_bytes.saturating_mul(4) / 3 + 4;
     let placement = cfg.uplink_data_placement.as_str();
-    let key = &cfg.uplink_data_key;
+    let key = crate::xhttp::config::default_uplink_data_key(&cfg.uplink_data_key, placement);
 
     let header_payload = if placement == PLACEMENT_AUTO || placement == PLACEMENT_HEADER {
         // `<key>-<index>` headers, the name in any case.
