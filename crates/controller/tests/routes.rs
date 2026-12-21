@@ -49,6 +49,7 @@ fn whole_with(home: &std::path::Path, setup: ApplySetup) -> ConfigApplyParams {
             path: home.join("config.yaml").to_str().unwrap().to_string(),
             setup,
         },
+        generation: None,
     }
 }
 
@@ -2440,7 +2441,10 @@ async fn a_core_on_its_own_opens_no_controller_on_its_first_apply() {
             },
         };
         control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
             .unwrap();
         assert_eq!(control.external_controller().borrow().address, "", "{kind}");

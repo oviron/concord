@@ -54,6 +54,14 @@ pub struct ControllerSettings {
     pub external_ui: Option<concord_engine::ServedDir>,
 }
 
+/// Monotonic generation state shared by `config.apply`, `config.patch`, and `config.fence`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConfigFenceState {
+    pub(crate) ticket: Option<LifeTicket>,
+    pub(crate) applied: u64,
+    pub(crate) fenced: u64,
+}
+
 pub struct Control {
     this: std::sync::Weak<Control>,
     engine: Arc<Engine>,
@@ -64,6 +72,10 @@ pub struct Control {
     /// The last failure and the lifetime it happened in; it shows only while that lifetime lasts.
     failed: Mutex<Option<(Option<LifeTicket>, String)>>,
     controller: watch::Sender<ControllerSettings>,
+    /// Async gate held for the whole commit (transferred into `on_committed` so RPC
+    /// cancellation cannot release it before the engine settles).
+    config_gate: Arc<tokio::sync::Mutex<()>>,
+    config_fence: Mutex<ConfigFenceState>,
     #[cfg(unix)]
     fds: AdoptedFds,
 }
@@ -113,6 +125,8 @@ impl Control {
                 status,
                 failed: Mutex::new(None),
                 controller: watch::Sender::new(ControllerSettings::default()),
+                config_gate: Arc::new(tokio::sync::Mutex::new(())),
+                config_fence: Mutex::new(ConfigFenceState::default()),
                 #[cfg(unix)]
                 fds: AdoptedFds::default(),
             }

@@ -194,6 +194,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
             path: profile.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
+        generation: None,
     };
     control.config_apply(whole.clone()).await.unwrap();
     std::fs::remove_file(b.path().join("config.yaml")).unwrap();
@@ -271,6 +272,7 @@ async fn an_apply_goes_ahead_of_a_reload_still_waiting_for_its_profile() {
             path: profile.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
+        generation: None,
     };
     timeout(PATIENCE, control.config_apply(whole))
         .await

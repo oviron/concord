@@ -59,6 +59,7 @@ impl Rig {
                     path: rig.home().join("config.yaml").to_str().unwrap().into(),
                     setup: Default::default(),
                 },
+                generation: None,
             })
             .await
             .unwrap();

@@ -323,7 +323,8 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     assert!(
         control
             .profile_inspect(ProfileParams {
-                profile: pref(&ok_yaml)
+                profile: pref(&ok_yaml),
+                full: false,
             })
             .await
             .is_ok()
@@ -379,7 +380,10 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
         assert!(control.profile_preview(preview(&pref(bad))).await.is_err());
         assert!(
             control
-                .profile_inspect(ProfileParams { profile: pref(bad) })
+                .profile_inspect(ProfileParams {
+                    profile: pref(bad),
+                    full: false,
+                })
                 .await
                 .is_err()
         );

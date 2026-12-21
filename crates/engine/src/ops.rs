@@ -227,9 +227,17 @@ pub async fn decrypt_config(
 }
 
 pub async fn profile_base(scope: CallerScope, path: String) -> Result<ProfileBase, Failure> {
+    profile_base_with(scope, path, false).await
+}
+
+pub async fn profile_base_with(
+    scope: CallerScope,
+    path: String,
+    full: bool,
+) -> Result<ProfileBase, Failure> {
     on_parse_stack(move || {
         let bytes = read_yaml(&scope, &path)?;
-        concord_config::profile_base(&bytes, None).map_err(Failure::Config)
+        concord_config::profile_base_with(&bytes, None, full).map_err(Failure::Config)
     })
     .await?
 }

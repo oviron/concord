@@ -35,7 +35,7 @@ impl Control {
         &self,
         params: ProfileParams,
     ) -> Result<ProfileInspect, ApiError> {
-        let base = ops::profile_base(self.read_scope(), params.profile.path)
+        let base = ops::profile_base_with(self.read_scope(), params.profile.path, params.full)
             .await
             .map_err(data_error)?;
         Ok(convert::profile_inspect(base))

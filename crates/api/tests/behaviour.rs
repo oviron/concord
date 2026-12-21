@@ -44,6 +44,7 @@ fn whole(home: &std::path::Path) -> ConfigApplyParams {
             path: home.join("config.yaml").to_str().unwrap().into(),
             setup: Default::default(),
         },
+        generation: None,
     }
 }
 
@@ -92,7 +93,10 @@ impl Rig {
         let path = self.home.join("config.yaml").to_str().unwrap().to_string();
         let source = ApplySource::Whole { path, setup };
         self.control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
     }
 
@@ -425,6 +429,7 @@ async fn an_apply_of_a_recipe_leaves_a_config_that_loads_alone() {
                 }),
                 setup: ApplySetup::default(),
             },
+            generation: None,
         })
         .await
         .unwrap();
@@ -450,6 +455,7 @@ async fn an_apply_of_a_recipe_leaves_a_config_that_loads_alone() {
         .unwrap();
     let replay = ConfigApplyParams {
         source: ApplySource::Replay(ReplaySource::default()),
+        generation: None,
     };
     control.config_apply(replay).await.unwrap();
     let general = control.config_general(Empty {}).await.unwrap();
@@ -587,6 +593,7 @@ async fn a_missing_file_is_not_found_and_not_a_bare_message() {
         .control
         .profile_inspect(ProfileParams {
             profile: rig.profile("absent.yaml"),
+            full: false,
         })
         .await
         .unwrap_err();
@@ -1252,6 +1259,7 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
                 path: profile.to_str().unwrap().to_string(),
                 setup,
             },
+            generation: None,
         })
         .await;
     assert!(fell_back.is_err(), "the profile does not load");
@@ -2802,6 +2810,7 @@ async fn the_profile_helpers_read_without_applying() {
         .control
         .profile_inspect(ProfileParams {
             profile: rig.profile("p.yaml"),
+            full: false,
         })
         .await
         .unwrap();
@@ -2811,6 +2820,18 @@ async fn the_profile_helpers_read_without_applying() {
     );
     assert_eq!(inspected.match_rules, ["MATCH,G"]);
     assert_eq!(inspected.digest.len(), 64);
+
+    let full = rig
+        .control
+        .profile_inspect(ProfileParams {
+            profile: rig.profile("p.yaml"),
+            full: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(full.config["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(full.config["proxy-groups"].as_array().unwrap().len(), 1);
+    assert_eq!(full.config["rule"].as_array().unwrap().len(), 1);
     let invalid = rig
         .control
         .config_validate(ConfigValidateParams {

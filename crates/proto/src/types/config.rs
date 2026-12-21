@@ -127,6 +127,9 @@ dto! {
     pub struct ConfigApplyParams {
         /// Where the profile comes from, with what that source takes besides.
         pub source: ApplySource,
+        /// Optional monotonic config generation enforced atomically with `config.fence`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub generation: Option<u64>,
     }
 
     /// What an apply of a host's own profile takes besides the profile.
@@ -325,6 +328,18 @@ dto! {
         pub geox_url: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub options: Option<Options>,
+        /// Optional monotonic config generation enforced atomically with `config.fence`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub generation: Option<u64>,
+    }
+
+    pub struct ConfigFenceParams {
+        pub generation: u64,
+    }
+
+    pub struct ConfigFenceResult {
+        pub applied: u64,
+        pub fenced: u64,
     }
 
     pub struct ConfigValidateParams {
@@ -344,6 +359,8 @@ dto! {
 
     pub struct ProfileParams {
         pub profile: ProfileRef,
+        #[serde(default)]
+        pub full: bool,
     }
 
     pub struct ProfileInspect {

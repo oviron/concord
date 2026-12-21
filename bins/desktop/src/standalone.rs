@@ -593,7 +593,10 @@ mod tests {
             setup: ApplySetup::default(),
         };
         control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
             .unwrap();
         assert_eq!(general(&control).await.mode, TunnelMode::Rule);

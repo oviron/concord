@@ -253,7 +253,13 @@ impl Rig {
         init(&control, self.home.path()).await;
         let source = ApplySource::Replay(ReplaySource::default());
         control
-            .config_apply_as(Origin::Host, ConfigApplyParams { source })
+            .config_apply_as(
+                Origin::Host,
+                ConfigApplyParams {
+                    source,
+                    generation: None,
+                },
+            )
             .await
             .unwrap();
         Rig { control, ..self }

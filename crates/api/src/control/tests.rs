@@ -49,6 +49,7 @@ fn unsavable(home: &Path) -> ConfigApplyParams {
             path: profile.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
+        generation: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn whole_with(home: &Path, setup: ApplySetup) -> ConfigApplyParams {
             path: home.join("config.yaml").to_str().unwrap().to_string(),
             setup,
         },
+        generation: None,
     }
 }
 
@@ -239,5 +241,90 @@ async fn a_reload_publishes_its_new_secret_before_the_old_fake_ip_saver_writes()
     reloading.await.unwrap().unwrap();
     assert_eq!(settings.borrow().secret, "new");
     assert!(cache.exists(), "the old saver never wrote");
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_fence_and_generation_enforce_monotonic_order() {
+    let home = tempfile::tempdir().unwrap();
+    let control = control_with(ControlOptions::default());
+    init(&control, home.path()).await;
+    let config_path = home.path().join("config.yaml");
+    std::fs::write(&config_path, "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let whole = |generation| ConfigApplyParams {
+        source: ApplySource::Whole {
+            path: config_path.to_string_lossy().into_owned(),
+            setup: ApplySetup::default(),
+        },
+        generation,
+    };
+
+    control
+        .config_apply_as(Origin::Host, whole(Some(2)))
+        .await
+        .unwrap();
+
+    let stale = control
+        .config_apply_as(Origin::Host, whole(Some(2)))
+        .await
+        .expect_err("duplicate generation must be refused");
+    assert!(
+        stale.message.contains("stale generation 2 ≤ 2"),
+        "unexpected error: {}",
+        stale.message
+    );
+
+    let fenced = control
+        .config_fence(ConfigFenceParams { generation: 5 })
+        .await
+        .unwrap();
+    assert_eq!(fenced.applied, 2);
+    assert_eq!(fenced.fenced, 5);
+
+    let below_fence = control
+        .config_patch(ConfigPatchParams {
+            log_level: Some(LogLevel::Debug),
+            generation: Some(4),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .expect_err("generation below fence must be refused");
+    assert!(
+        below_fence.message.contains("stale generation 4 < 5"),
+        "unexpected error: {}",
+        below_fence.message
+    );
+
+    control
+        .config_patch(ConfigPatchParams {
+            log_level: Some(LogLevel::Debug),
+            generation: Some(5),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control
+            .config_fence(ConfigFenceParams { generation: 5 })
+            .await
+            .unwrap()
+            .applied,
+        5
+    );
+
+    // Unnumbered apply resets applied to 0 (matching libmihomo's configgen.go).
+    control
+        .config_apply_as(Origin::Host, whole(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        control
+            .config_fence(ConfigFenceParams { generation: 0 })
+            .await
+            .unwrap()
+            .applied,
+        0
+    );
+
     control.shutdown().await;
 }

@@ -55,7 +55,10 @@ impl Rig {
         let rig = Rig::on(self._dir).await;
         let source = ApplySource::Replay(ReplaySource::default());
         rig.control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
             .unwrap();
         rig
@@ -72,7 +75,10 @@ impl Rig {
     ) -> Result<ConfigApplyResult, ApiError> {
         let source = ApplySource::Compose { compose, setup };
         self.control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
     }
 
@@ -86,7 +92,10 @@ impl Rig {
             setup: ApplySetup::default(),
         };
         self.control
-            .config_apply(ConfigApplyParams { source })
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
             .await
     }
 
@@ -486,7 +495,10 @@ async fn a_core_on_its_own_listens_where_the_config_in_force_says() {
         setup: ApplySetup::default(),
     };
     control
-        .config_apply(ConfigApplyParams { source })
+        .config_apply(ConfigApplyParams {
+            source,
+            generation: None,
+        })
         .await
         .unwrap();
     assert_eq!(address(&control), format!("127.0.0.1:{moved}"));
@@ -511,7 +523,10 @@ async fn a_core_on_its_own_listens_where_the_config_in_force_says() {
     let setup = ApplySetup::default();
     let source = ApplySource::Compose { compose, setup };
     control
-        .config_apply(ConfigApplyParams { source })
+        .config_apply(ConfigApplyParams {
+            source,
+            generation: None,
+        })
         .await
         .unwrap();
     assert_eq!(address(&control), "");
@@ -665,7 +680,12 @@ async fn an_elevated_host_checks_a_recipe_where_it_reads_it() {
             path,
             setup: ApplySetup::default(),
         };
-        let applied = control.config_apply(ConfigApplyParams { source }).await;
+        let applied = control
+            .config_apply(ConfigApplyParams {
+                source,
+                generation: None,
+            })
+            .await;
         assert_eq!(applied.is_ok(), reads, "{name}");
     }
     control.shutdown().await;
@@ -782,6 +802,7 @@ async fn a_whole_profile_on_its_own_is_kept_as_it_was_written() {
             path: path.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
+        generation: None,
     };
     let elsewhere = dir.path().join("written.yaml");
     std::fs::write(&elsewhere, &text).unwrap();
@@ -810,7 +831,10 @@ async fn a_recipe_applied_whole_from_a_relative_path_reads_its_files_from_there(
         setup: ApplySetup::default(),
     };
     rig.control
-        .config_apply(ConfigApplyParams { source })
+        .config_apply(ConfigApplyParams {
+            source,
+            generation: None,
+        })
         .await
         .unwrap();
     rig.compose(json!({"patch": [{"op": "replace", "path": "/mode", "value": "global"}]}))

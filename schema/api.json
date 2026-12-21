@@ -131,6 +131,17 @@
       }
     },
     {
+      "name": "config.fence",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/ConfigFenceParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ConfigFenceResult"
+      }
+    },
+    {
       "name": "config.general",
       "kind": "unary",
       "exec": "concurrent",
@@ -2030,6 +2041,15 @@
         "source": {
           "$ref": "#/$defs/ApplySource",
           "description": "Where the profile comes from, with what that source takes besides."
+        },
+        "generation": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Optional monotonic config generation enforced atomically with `config.fence`."
         }
       },
       "required": [
@@ -2752,6 +2772,15 @@
               "type": "null"
             }
           ]
+        },
+        "generation": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Optional monotonic config generation enforced atomically with `config.fence`."
         }
       },
       "description": "An absent field keeps the value in force."
@@ -2818,6 +2847,38 @@
         "seq"
       ],
       "description": "The order of a change among all changes of state a host keeps."
+    },
+    "ConfigFenceParams": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "generation"
+      ]
+    },
+    "ConfigFenceResult": {
+      "type": "object",
+      "properties": {
+        "applied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "fenced": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "applied",
+        "fenced"
+      ]
     },
     "GeneralState": {
       "type": "object",
@@ -3182,6 +3243,10 @@
       "properties": {
         "profile": {
           "$ref": "#/$defs/ProfileRef"
+        },
+        "full": {
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [

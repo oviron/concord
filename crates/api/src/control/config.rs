@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use concord_common::mesh::InboundPorts;
+use concord_common::sync::lock;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
     ControllerCors, ControllerPatch, Failure, GeneralPatch, IpCidr, Legacy, LifeTicket,
@@ -134,7 +136,7 @@ impl Control {
         let apply = Apply {
             keep_listener_settings: !force,
         };
-        self.config_apply_with(ticket, origin, source, params, profile_error, apply)
+        self.config_apply_with(ticket, origin, source, params, None, profile_error, apply)
             .await
     }
 
@@ -144,6 +146,7 @@ impl Control {
         params: ConfigApplyParams,
     ) -> Result<ConfigApplyResult, ApiError> {
         let ticket = self.life_ticket()?;
+        let generation = params.generation;
         let (source, setup) = match params.source {
             ApplySource::Whole { path, setup } => (ProfileSource::Whole { path }, setup),
             ApplySource::Compose { compose, setup } => {
@@ -191,20 +194,31 @@ impl Control {
             }
         };
         let apply = Apply::default();
-        self.config_apply_with(ticket, origin, source, setup, core_error, apply)
+        self.config_apply_with(ticket, origin, source, setup, generation, core_error, apply)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn config_apply_with(
         &self,
         ticket: LifeTicket,
         origin: Origin,
         source: ProfileSource,
         params: ApplySetup,
+        generation: Option<u64>,
         error: impl FnOnce(Failure) -> ApiError,
         apply: Apply,
     ) -> Result<ConfigApplyResult, ApiError> {
         self.require_initialized()?;
+        let gate = Arc::clone(&self.config_gate).lock_owned().await;
+        if self.life_ticket()? != ticket {
+            return Err(ApiError::conflict("stale", "core lifetime changed"));
+        }
+        if let Some(value) = generation {
+            let mut state = lock(&self.config_fence);
+            reset_fence_for_ticket(&mut state, ticket);
+            check_generation(value, *state)?;
+        }
         let _answering = self.engine.hold_first_loads();
         let mut host = params.host.unwrap_or_default();
         let host_credential = host.host_credential.take();
@@ -217,7 +231,7 @@ impl Control {
                 secret: host.secret,
             },
         };
-        let installed = self
+        let result = self
             .engine
             .setup_admitting(
                 ticket,
@@ -228,11 +242,22 @@ impl Control {
                     options: core_options(params.options),
                 },
                 host_credential,
-                Some(self.on_committed(ticket)),
+                Some(self.on_committed(ticket, generation, gate)),
                 admission,
             )
-            .await
-            .map_err(error)?;
+            .await;
+        let installed = match result {
+            Ok(installed) => installed,
+            Err(failure) => {
+                // If setup rejected the profile after installing fallback, clear applied
+                // so a subsequent config.fence never confirms the rejected generation.
+                let mut state = lock(&self.config_fence);
+                if state.ticket == Some(ticket) && generation.is_some() && state.applied == generation.unwrap_or(0) {
+                    state.applied = 0;
+                }
+                return Err(error(failure));
+            }
+        };
         Ok(ConfigApplyResult {
             warnings: installed
                 .warnings
@@ -245,11 +270,17 @@ impl Control {
     }
 
     /// Settles the commit on its own task, so a request that goes away leaves nothing undone.
-    fn on_committed(&self, ticket: LifeTicket) -> OnCommitted {
+    fn on_committed(
+        &self,
+        ticket: LifeTicket,
+        generation: Option<u64>,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+    ) -> OnCommitted {
         let control = self.this.clone();
         Box::new(move |outcome| {
+            let _gate = gate;
             if let Some(control) = control.upgrade() {
-                control.settle(ticket, outcome);
+                control.settle(ticket, outcome, generation);
             }
         })
     }
@@ -266,7 +297,7 @@ impl Control {
     }
 
     /// Publishes how `ticket`'s commit ended and the controller it leaves listening.
-    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>) {
+    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>, generation: Option<u64>) {
         match outcome {
             Outcome::Installed {
                 general,
@@ -279,6 +310,14 @@ impl Control {
                     cors: general.external_controller_cors.clone(),
                     external_ui: external_ui.cloned(),
                 });
+                {
+                    let mut state = lock(&self.config_fence);
+                    reset_fence_for_ticket(&mut state, ticket);
+                    state.applied = match generation {
+                        Some(value) => state.applied.max(value),
+                        None => 0,
+                    };
+                }
                 self.publish(Some(ticket), None);
             }
             Outcome::Failed(failure) => {
@@ -295,7 +334,9 @@ impl Control {
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
         self.require_configured()?;
-        self.commit_config_update(ticket, origin, request).await
+        let gate = Arc::clone(&self.config_gate).lock_owned().await;
+        self.commit_config_update(ticket, origin, request, None, gate)
+            .await
     }
 
     pub(super) async fn config_patch(
@@ -303,8 +344,15 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
+        let generation = params.generation;
         patchable(&params)?;
         self.require_configured()?;
+        let gate = Arc::clone(&self.config_gate).lock_owned().await;
+        if let Some(value) = generation {
+            let mut state = lock(&self.config_fence);
+            reset_fence_for_ticket(&mut state, ticket);
+            check_generation(value, *state)?;
+        }
         let request = UpdateRequest {
             general: GeneralPatch {
                 tun: params.tun.map(|tun| EngineTunPatch {
@@ -336,7 +384,7 @@ impl Control {
                 secret: params.secret,
             },
         };
-        self.commit_config_update(ticket, Origin::Host, request)
+        self.commit_config_update(ticket, Origin::Host, request, generation, gate)
             .await
     }
 
@@ -345,14 +393,33 @@ impl Control {
         ticket: LifeTicket,
         origin: Origin,
         request: UpdateRequest,
+        generation: Option<u64>,
+        gate: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<ChangeSeq, ApiError> {
-        let on_committed = self.on_committed(ticket);
+        let on_committed = self.on_committed(ticket, generation, gate);
         let seq = self
             .engine
             .update_with(ticket, origin, request, Some(on_committed))
             .await
             .map_err(core_error)?;
         Ok(ChangeSeq { seq })
+    }
+
+    pub(super) async fn config_fence(
+        &self,
+        params: ConfigFenceParams,
+    ) -> Result<ConfigFenceResult, ApiError> {
+        let _gate = self.config_gate.lock().await;
+        let ticket = self.life_ticket().ok();
+        let mut state = lock(&self.config_fence);
+        if let Some(ticket) = ticket {
+            reset_fence_for_ticket(&mut state, ticket);
+        }
+        state.fenced = state.fenced.max(params.generation);
+        Ok(ConfigFenceResult {
+            applied: state.applied,
+            fenced: state.fenced,
+        })
     }
 
     pub(super) async fn config_apply(
@@ -393,6 +460,32 @@ impl Control {
             .map_err(data_error)?;
         self.text_result(params.output, text)
     }
+}
+
+fn reset_fence_for_ticket(state: &mut super::ConfigFenceState, ticket: LifeTicket) {
+    if state.ticket != Some(ticket) {
+        *state = super::ConfigFenceState {
+            ticket: Some(ticket),
+            applied: 0,
+            fenced: 0,
+        };
+    }
+}
+
+fn check_generation(generation: u64, state: super::ConfigFenceState) -> Result<(), ApiError> {
+    if generation <= state.applied {
+        return Err(ApiError::invalid_params(format!(
+            "stale generation {generation} ≤ {}",
+            state.applied
+        )));
+    }
+    if generation < state.fenced {
+        return Err(ApiError::invalid_params(format!(
+            "stale generation {generation} < {} (fenced)",
+            state.fenced
+        )));
+    }
+    Ok(())
 }
 
 fn controller_cors(cors: ControllerCorsPatch) -> ControllerCors {
