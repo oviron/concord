@@ -105,6 +105,7 @@ mod tests {
     use std::time::Duration;
 
     use concord_common::Address;
+    use concord_common::resets::Resets;
     use concord_common::sync::lock;
     use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
     use tokio::sync::mpsc;
@@ -197,6 +198,35 @@ mod tests {
         assert_eq!(end, Ok(SENT.len()));
     }
 
+    async fn a_barred_stream_dropped_unflushed_sends_it_all(protocol: MuxProtocol) {
+        let (client, mut far) = client(protocol, owner().0);
+        let scope = crate::DialScope {
+            barred: Some("node".into()),
+            ..Default::default()
+        };
+        let target = Address::new("example.com", 443);
+        let mut stream = client.connect_tcp(&target, &scope).await.unwrap();
+        stream.write_all(SENT).await.unwrap();
+        drop(stream);
+        let mut sent = Vec::new();
+        timeout(Duration::from_secs(5), far.read_to_end(&mut sent))
+            .await
+            .expect("the client kept its connection")
+            .unwrap();
+        let arrived = sent.iter().filter(|byte| **byte == SENT[0]).count();
+        assert!(arrived >= SENT.len(), "{arrived} of {}", SENT.len());
+    }
+
+    #[tokio::test]
+    async fn a_barred_smux_stream_dropped_unflushed_sends_it_all() {
+        a_barred_stream_dropped_unflushed_sends_it_all(MuxProtocol::Smux).await;
+    }
+
+    #[tokio::test]
+    async fn a_barred_yamux_stream_dropped_unflushed_sends_it_all() {
+        a_barred_stream_dropped_unflushed_sends_it_all(MuxProtocol::Yamux).await;
+    }
+
     #[tokio::test]
     async fn smux_streams_outlive_their_session() {
         a_closed_session_still_delivers(MuxProtocol::Smux).await;
@@ -243,7 +273,11 @@ mod tests {
             let _ = serve_session(Box::new(far), false, &owner, on_stream).await;
         });
         let session = client
-            .new_session(&Default::default(), Arc::default(), None)
+            .new_session(
+                &Default::default(),
+                Arc::default(),
+                Resets::default().ticket(),
+            )
             .await
             .unwrap();
         let mut stream = session.open().await.unwrap();

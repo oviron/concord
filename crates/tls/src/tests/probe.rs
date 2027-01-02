@@ -291,9 +291,8 @@ async fn rustls_alone_reads_past_the_record_and_boring_does_not() {
 
     let probe = start_server(&leaf);
     let consumed = probe.consumed.clone();
-    let spec = ClientFingerprint::Chrome.spec().unwrap();
     let boring = crate::boring_backend::BoringConnector::new(
-        spec,
+        ClientFingerprint::Chrome,
         Arc::new(CertPolicy::new(&TlsOptions::default(), ca.trust()).unwrap()),
         &[],
         None,

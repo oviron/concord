@@ -18,6 +18,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
 use concord_common::{BoxStream, Stream};
@@ -103,14 +104,35 @@ fn rustls_error(field: &'static str) -> impl FnOnce(rustls::Error) -> ServerTlsE
 
 /// The certificate a rustls listener presents on each new handshake.
 #[derive(Debug)]
-pub struct Certs(ArcSwap<CertifiedKey>);
+pub struct Certs(ArcSwap<Held>);
+
+#[derive(Debug)]
+struct Held {
+    key: Arc<CertifiedKey>,
+    until: Option<SystemTime>,
+}
 
 impl Certs {
     pub fn new(certificate_pem: &[u8], private_key_pem: &[u8]) -> Result<Self, ServerTlsError> {
-        Ok(Self(ArcSwap::from_pointee(parse_rustls(
-            certificate_pem,
-            private_key_pem,
-        )?)))
+        Self::held(certificate_pem, private_key_pem, None)
+    }
+
+    /// Presents nothing from `until` on, by the device's clock, so every handshake then fails.
+    pub fn until(
+        certificate_pem: &[u8],
+        private_key_pem: &[u8],
+        until: SystemTime,
+    ) -> Result<Self, ServerTlsError> {
+        Self::held(certificate_pem, private_key_pem, Some(until))
+    }
+
+    fn held(
+        certificate_pem: &[u8],
+        private_key_pem: &[u8],
+        until: Option<SystemTime>,
+    ) -> Result<Self, ServerTlsError> {
+        let key = Arc::new(parse_rustls(certificate_pem, private_key_pem)?);
+        Ok(Self(ArcSwap::from_pointee(Held { key, until })))
     }
 
     pub fn replace(
@@ -118,13 +140,22 @@ impl Certs {
         certificate_pem: &[u8],
         private_key_pem: &[u8],
     ) -> Result<(), ServerTlsError> {
-        self.0
-            .store(Arc::new(parse_rustls(certificate_pem, private_key_pem)?));
+        self.adopt(&Self::new(certificate_pem, private_key_pem)?);
         Ok(())
     }
 
-    pub fn current(&self) -> Arc<CertifiedKey> {
-        self.0.load_full()
+    pub fn adopt(&self, next: &Self) {
+        self.0.store(next.0.load_full());
+    }
+
+    pub fn live(&self) -> Option<Arc<CertifiedKey>> {
+        let held = self.0.load();
+        let past = held.until.is_some_and(|until| SystemTime::now() >= until);
+        (!past).then(|| held.key.clone())
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live().is_some()
     }
 }
 
@@ -177,7 +208,7 @@ impl From<Arc<EchCerts>> for TcpCerts {
 
 impl ResolvesServerCert for Certs {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.current())
+        self.live()
     }
 }
 

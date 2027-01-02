@@ -115,6 +115,7 @@ impl Side {
             target: CommitTarget::Running,
             inbound: Inbound {
                 ports,
+                own_ports: Default::default(),
                 handler: ports_to.clone(),
             },
         };

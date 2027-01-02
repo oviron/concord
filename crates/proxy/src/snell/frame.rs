@@ -6,7 +6,6 @@ use aws_lc_rs::aead::{
     AES_128_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
 };
 use bytes::BytesMut;
-use concord_common::stream_buffer::BufferRequirements;
 
 use super::codec::{Decode, Encode};
 use crate::util::{invalid_data, open_into, seal_append};
@@ -200,6 +199,8 @@ impl Sealer {
 }
 
 impl Encode for Sealer {
+    const MTU: usize = MAX_CHUNK;
+
     fn seal_stream(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
         if self.scheme != Scheme::V4 {
             for chunk in data.chunks(MAX_CHUNK) {
@@ -242,29 +243,6 @@ impl Encode for Sealer {
         }
         self.put_salt(out);
         self.aead()?.append(out, &[0, 0], &[])
-    }
-
-    fn write_requirements(&self) -> BufferRequirements {
-        let header = if self.scheme == Scheme::V4 {
-            V4_HEADER
-        } else {
-            2
-        };
-        let initial = if self.salt_sent {
-            0
-        } else {
-            SALT + if self.scheme == Scheme::V4 {
-                self.initial_padding
-            } else {
-                0
-            }
-        };
-        BufferRequirements {
-            mtu: MAX_CHUNK,
-            front: header + TAG + initial,
-            rear: TAG,
-            ..BufferRequirements::default()
-        }
     }
 }
 

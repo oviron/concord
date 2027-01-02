@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,10 +15,11 @@ use crate::duplex;
 use crate::mitm::{self, Wire};
 use crate::origin::Ports;
 use crate::probe::{self, Delta, Window};
-use crate::socks::{self, Entry, Udp};
+use crate::socks::{self, Entry};
 use crate::stats;
 use crate::stream::{self, Direction};
 use crate::syscalls;
+use crate::udp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -38,6 +38,8 @@ pub enum Workload {
     MitmH2Rr,
     MitmCrr,
     HttpRr,
+    ForwardRr,
+    ForwardCrr,
     PageLoad,
     Idle,
     Quiet,
@@ -46,7 +48,7 @@ pub enum Workload {
 }
 
 impl Workload {
-    pub const ALL: [Workload; 19] = [
+    pub const ALL: [Workload; 21] = [
         Workload::TcpDown,
         Workload::TcpUp,
         Workload::TcpMulti,
@@ -61,6 +63,8 @@ impl Workload {
         Workload::MitmH2Rr,
         Workload::MitmCrr,
         Workload::HttpRr,
+        Workload::ForwardRr,
+        Workload::ForwardCrr,
         Workload::PageLoad,
         Workload::Idle,
         Workload::Quiet,
@@ -84,6 +88,8 @@ impl Workload {
             Workload::MitmH2Rr => "mitm-h2-rr",
             Workload::MitmCrr => "mitm-crr",
             Workload::HttpRr => "http-rr",
+            Workload::ForwardRr => "forward-rr",
+            Workload::ForwardCrr => "forward-crr",
             Workload::PageLoad => "page-load",
             Workload::Idle => "idle",
             Workload::Quiet => "quiet",
@@ -116,6 +122,12 @@ impl Workload {
             Workload::HttpRr => {
                 "mitm cases: 64-byte plain HTTP/1.1 POST and answer over one connection"
             }
+            Workload::ForwardRr => {
+                "direct-http: plain HTTP GET of an absolute URI and its 64-byte answer, over one connection to the proxy"
+            }
+            Workload::ForwardCrr => {
+                "direct-http: connect to the proxy, one plain HTTP GET of an absolute URI, close"
+            }
             Workload::PageLoad => {
                 "pages of --page-conns HTTPS connections opened at once, 10 to 200 KiB each: time to the last byte and to each response head"
             }
@@ -147,6 +159,11 @@ impl Workload {
             self,
             Workload::MitmRr | Workload::MitmH2Rr | Workload::MitmCrr | Workload::HttpRr
         )
+    }
+
+    /// Sends the proxy requests to forward, so it runs on `direct-http` only.
+    pub fn needs_http_entry(self) -> bool {
+        matches!(self, Workload::ForwardRr | Workload::ForwardCrr)
     }
 
     /// In no tier: it runs when `--workloads` names it.
@@ -379,7 +396,13 @@ fn syscall_metrics(m: &mut Metrics, closed: &Closed, unit: &str, count: f64) {
     }
 }
 
-fn latency_metrics(m: &mut Metrics, prefix: &str, samples: &mut [u64], unit_ns: f64, unit: &str) {
+pub(crate) fn latency_metrics(
+    m: &mut Metrics,
+    prefix: &str,
+    samples: &mut [u64],
+    unit_ns: f64,
+    unit: &str,
+) {
     if samples.is_empty() {
         return;
     }
@@ -411,20 +434,31 @@ pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
         Workload::TcpDuplex => duplex::run(ctx).await,
         Workload::TcpRr => rr(ctx).await,
         Workload::TcpCrr => crr(ctx).await,
-        Workload::UdpStream => udp(ctx, ctx.udp_size, ctx.udp_window, 1).await,
-        Workload::UdpMulti => udp(ctx, ctx.udp_size, ctx.udp_window, ctx.flows).await,
-        Workload::UdpRr => udp(ctx, 64, 1, 1).await,
+        Workload::UdpStream => udp::run(ctx, ctx.udp_size, ctx.udp_window, 1).await,
+        Workload::UdpMulti => udp::run(ctx, ctx.udp_size, ctx.udp_window, ctx.flows).await,
+        Workload::UdpRr => udp::run(ctx, 64, 1, 1).await,
         Workload::UdpCrr => {
             let (entry, target) = (ctx.entry, ctx.at(ctx.ports.udp));
-            crr_with(ctx, "udp-crr", move || udp_crr_once(entry, target)).await
+            crr_with(ctx, "udp-crr", move || udp::crr_once(entry, target)).await
         }
         Workload::MitmRr => mitm::rr(ctx, Wire::H1).await,
         Workload::MitmH2Rr => mitm::rr(ctx, Wire::H2).await,
         Workload::MitmCrr => {
             let ctx_ = ctx.clone();
-            crr_with(ctx, "mitm-crr", move || mitm::crr_once(ctx_.clone())).await
+            crr_with(ctx, "mitm-crr", move || {
+                mitm::crr_once(ctx_.clone(), Wire::H1)
+            })
+            .await
         }
         Workload::HttpRr => mitm::rr(ctx, Wire::Plain).await,
+        Workload::ForwardRr => mitm::rr(ctx, Wire::Forward("keep-alive")).await,
+        Workload::ForwardCrr => {
+            let ctx_ = ctx.clone();
+            crr_with(ctx, "forward-crr", move || {
+                mitm::crr_once(ctx_.clone(), Wire::Forward("close"))
+            })
+            .await
+        }
         Workload::PageLoad => page_load(ctx).await,
         Workload::Idle | Workload::Quiet | Workload::Startup | Workload::Large => {
             Err(format!("{} runs on a fresh core", workload.name()))
@@ -483,10 +517,11 @@ async fn crr(ctx: &Ctx) -> Io<Metrics> {
 }
 
 /// `crr_conns` connections, `crr_concurrency` at a time, each made and timed by `once`.
-async fn crr_with<F, Fut>(ctx: &Ctx, name: &str, once: F) -> Io<Metrics>
+async fn crr_with<F, Fut, E>(ctx: &Ctx, name: &str, once: F) -> Io<Metrics>
 where
     F: Fn() -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<u64, String>> + Send,
+    Fut: Future<Output = Result<u64, E>> + Send,
+    E: std::fmt::Display,
 {
     let run = |count: usize| {
         let next = Arc::new(AtomicU64::new(0));
@@ -500,7 +535,7 @@ where
                     while (next.fetch_add(1, Ordering::Relaxed) as usize) < count {
                         match once().await {
                             Ok(ns) => ok.push(ns),
-                            Err(e) => errors.push(e),
+                            Err(e) => errors.push(e.to_string()),
                         }
                     }
                     (ok, errors)
@@ -654,7 +689,7 @@ fn error_kinds(errors: &[String]) -> String {
         .join("; ")
 }
 
-async fn crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
+async fn crr_once(entry: Entry, target: SocketAddr) -> std::io::Result<u64> {
     let started = Instant::now();
     let work = async {
         let mut stream = socks::connect(entry, target).await?;
@@ -666,201 +701,14 @@ async fn crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
     };
     match tokio::time::timeout(Duration::from_secs(5), work).await {
         Ok(Ok(())) => Ok(started.elapsed().as_nanos() as u64),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("timed out".into()),
-    }
-}
-
-const LOSS_AFTER: Duration = Duration::from_millis(250);
-
-/// What one UDP flow counted inside the measured window.
-#[derive(Default)]
-struct UdpTally {
-    sent: u64,
-    received: u64,
-    lost: u64,
-    rtts: Vec<u64>,
-}
-
-/// `flows` UDP flows, each with `window` packets of `size` bytes in flight; one missing for
-/// `LOSS_AFTER` counts as lost and frees its slot.
-async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics> {
-    let size = size.max(16);
-    let mut opened = Vec::with_capacity(flows);
-    for _ in 0..flows {
-        let flow = Udp::open(ctx.entry, ctx.at(ctx.ports.udp))
-            .await
-            .map_err(io("udp associate"))?;
-        opened.push(flow);
-    }
-    let measure_from = Instant::now() + ctx.warmup;
-    let end = measure_from + ctx.duration;
-    let tasks: Vec<_> = opened
-        .into_iter()
-        .map(|flow| tokio::spawn(udp_flow(flow, size, window, measure_from..end)))
-        .collect();
-    tokio::time::sleep_until(measure_from.into()).await;
-    let windows = Windows::open(ctx.pids);
-    tokio::time::sleep_until(end.into()).await;
-    let closed = windows.close();
-    let mut tallies = Vec::with_capacity(flows);
-    for task in tasks {
-        tallies.push(task.await.map_err(|e| format!("udp flow: {e}"))??);
-    }
-    let elapsed = ctx.duration.as_secs_f64();
-    let received: u64 = tallies.iter().map(|t| t.received).sum();
-    if received == 0 {
-        return Err("no UDP packet came back".into());
-    }
-    let sent: u64 = tallies.iter().map(|t| t.sent).sum();
-    let lost: u64 = tallies.iter().map(|t| t.lost).sum();
-    let per_flow: Vec<f64> = tallies
-        .iter()
-        .map(|t| (t.received * size as u64) as f64 * 8.0 / 1e6 / elapsed)
-        .collect();
-    let mut rtts: Vec<u64> = tallies.into_iter().flat_map(|t| t.rtts).collect();
-    let mut m = Metrics::new();
-    let bytes = received * size as u64;
-    m.insert("mbps".into(), bytes as f64 * 8.0 / 1e6 / elapsed);
-    m.insert("pps".into(), received as f64 / elapsed);
-    m.insert("loss_pct".into(), lost as f64 * 100.0 / sent.max(1) as f64);
-    if flows > 1 {
-        m.insert("jain".into(), stats::jain(&per_flow));
-        m.insert(
-            "min_flow_mbps".into(),
-            per_flow.iter().copied().fold(f64::INFINITY, f64::min),
-        );
-    }
-    latency_metrics(&mut m, "rtt_", &mut rtts, 1e3, "us");
-    costs(&mut m, &closed, Some(bytes * 2), None);
-    Ok(m)
-}
-
-/// Counts the packets whose send ended inside `measured`, and waits for each to come back or be lost.
-async fn udp_flow(flow: Udp, size: usize, window: usize, measured: Range<Instant>) -> Io<UdpTally> {
-    let header = flow.header_len();
-    let mut packet = vec![0u8; header + size];
-    let mut buf = vec![0u8; 65_536];
-    let mut inflight: HashMap<u64, Instant> = HashMap::with_capacity(window * 2);
-    let mut seq = 0u64;
-    let mut tally = UdpTally::default();
-    loop {
-        while inflight.len() < window && Instant::now() < measured.end {
-            seq += 1;
-            packet[header..header + 8].copy_from_slice(&seq.to_le_bytes());
-            match flow.send(&mut packet).await {
-                Err(err) if interface_queue_full(&err) => break,
-                sent => sent.map_err(io("udp send"))?,
-            }
-            let sent = Instant::now();
-            inflight.insert(seq, sent);
-            tally.sent += u64::from(measured.contains(&sent));
-        }
-        if inflight.is_empty() && Instant::now() >= measured.end {
-            break;
-        }
-        let answer = tokio::time::timeout(Duration::from_millis(20), flow.recv(&mut buf)).await;
-        let now = Instant::now();
-        inflight.retain(|_, at| {
-            let keep = now.duration_since(*at) < LOSS_AFTER;
-            if !keep && measured.contains(at) {
-                tally.lost += 1;
-            }
-            keep
-        });
-        match answer {
-            Ok(Ok(payload)) if payload.len() >= 8 => {
-                let id = u64::from_le_bytes(payload[..8].try_into().unwrap_or_default());
-                if let Some(at) = inflight.remove(&id)
-                    && measured.contains(&at)
-                {
-                    tally.received += 1;
-                    tally.rtts.push(now.duration_since(at).as_nanos() as u64);
-                }
-            }
-            Ok(Err(err)) => return Err(format!("udp recv: {err}")),
-            Ok(Ok(_)) | Err(_) => {}
-        }
-    }
-    Ok(tally)
-}
-
-/// Darwin fails a send with `ENOBUFS` while the outgoing interface's queue is full, instead of
-/// waiting for room.
-fn interface_queue_full(err: &std::io::Error) -> bool {
-    cfg!(target_vendor = "apple") && err.raw_os_error() == Some(libc::ENOBUFS)
-}
-
-/// One short UDP session: a fresh socket, one 64-byte ping and its echo, then close.
-async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
-    let started = Instant::now();
-    let work = async {
-        let flow = Udp::open(entry, target).await?;
-        let mut packet = vec![0u8; flow.header_len() + 64];
-        flow.send(&mut packet).await?;
-        let mut buf = [0u8; 2048];
-        flow.recv(&mut buf).await?;
-        Ok::<_, std::io::Error>(())
-    };
-    match tokio::time::timeout(LOSS_AFTER, work).await {
-        Ok(Ok(())) => Ok(started.elapsed().as_nanos() as u64),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("lost".into()),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(std::io::Error::other("timed out")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Duration, Entry, Instant, Udp, UdpTally, error_kinds, interface_queue_full, mitm,
-        page_sizes, udp_flow,
-    };
-
-    const WINDOW: Duration = Duration::from_millis(100);
-
-    /// One flow of two packets at a time against a peer that answers when `echo` is set.
-    async fn udp_tally(echo: bool, warmup: Duration, window: Duration) -> UdpTally {
-        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let flow = Udp::open(Entry::Tun, peer.local_addr().unwrap())
-            .await
-            .unwrap();
-        let peer = tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            while let Ok((n, from)) = peer.recv_from(&mut buf).await {
-                if echo {
-                    peer.send_to(&buf[..n], from).await.unwrap();
-                }
-            }
-        });
-        let start = Instant::now() + warmup;
-        let tally = udp_flow(flow, 16, 2, start..start + window).await.unwrap();
-        peer.abort();
-        tally
-    }
-
-    #[tokio::test]
-    async fn packets_still_out_when_the_window_closes_are_waited_for_and_lost() {
-        let tally = udp_tally(false, Duration::ZERO, WINDOW).await;
-        assert_eq!((tally.sent, tally.received, tally.lost), (2, 0, 2));
-    }
-
-    #[tokio::test]
-    async fn only_packets_sent_inside_the_window_count() {
-        let warmup_only = udp_tally(true, WINDOW, Duration::ZERO).await;
-        assert_eq!((warmup_only.sent, warmup_only.received), (0, 0));
-        let tally = udp_tally(true, WINDOW, WINDOW).await;
-        assert!(tally.received > 0);
-        assert_eq!(tally.sent, tally.received + tally.lost);
-        assert_eq!(tally.rtts.len() as u64, tally.received);
-    }
-
-    #[test]
-    fn a_full_interface_queue_is_backpressure_only_on_darwin() {
-        let full = std::io::Error::from_raw_os_error(libc::ENOBUFS);
-        assert_eq!(interface_queue_full(&full), cfg!(target_vendor = "apple"));
-        let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
-        assert!(!interface_queue_full(&refused));
-    }
+    use super::{Entry, error_kinds, mitm, page_sizes};
 
     #[test]
     fn page_sizes_span_ten_to_two_hundred_kib() {

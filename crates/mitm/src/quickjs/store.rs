@@ -126,7 +126,7 @@ mod tests {
     fn a_host_keeps_the_store_smaller() {
         let dir = tempfile::tempdir().unwrap();
         let most = 1 << 20;
-        let engine = super::super::QuickJs::new(Arc::new(HomeDir::new(dir.path())), most);
+        let engine = super::super::QuickJs::new(Arc::new(HomeDir::new(dir.path())), most, false);
         assert!(engine.store.write("a", &"x".repeat(most / 2)));
         assert!(!engine.store.write("b", &"x".repeat(most / 2)));
     }

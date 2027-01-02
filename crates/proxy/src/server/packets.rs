@@ -381,7 +381,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_quic_datagram_is_lent_from_where_it_arrived() {
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(1)).unwrap();
         let session = IdleSession::new(inbox, MockSender::succeeding);
         for (packet, data) in [(1, &b"one"[..]), (2, b"two")] {
@@ -392,7 +392,7 @@ mod tests {
                 addr: Some(Address::new("1.1.1.1", 53)),
                 data: Bytes::from_static(data),
             };
-            sessions.deliver(1, part, Some);
+            sessions.deliver(1, part);
         }
         for data in [b"one", b"two"] {
             assert_eq!(crate::testing::recv_in_place(&session).await.0, data);
@@ -401,7 +401,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_send_does_not_extend_idle_timeout() {
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(1)).unwrap();
         let session = IdleSession::new(inbox, MockSender::failing);
 
@@ -430,7 +430,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn first_activity_without_read_or_write_expires_at_udp_idle() {
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(2)).unwrap();
         // Deliver only 1 of 2 fragments so inbox stays empty.
         sessions.deliver(
@@ -442,7 +442,6 @@ mod tests {
                 addr: Some(Address::new("1.1.1.1", 53)),
                 data: Bytes::from_static(b"part"),
             },
-            Some,
         );
         let session = IdleSession::new(inbox, MockSender::succeeding);
 
@@ -471,7 +470,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn download_only_session_stays_alive_across_writes_and_expires_after_last_write() {
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(3)).unwrap();
         sessions.deliver(
             3,
@@ -482,7 +481,6 @@ mod tests {
                 addr: Some(Address::new("1.1.1.1", 53)),
                 data: Bytes::from_static(b"req"),
             },
-            Some,
         );
         let session = IdleSession::new(inbox, MockSender::succeeding);
 

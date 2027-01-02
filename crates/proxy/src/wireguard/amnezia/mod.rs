@@ -471,17 +471,18 @@ impl Amnezia {
             0
         };
         let mut datagram = vec![0u8; pad + packet.len() + trailer];
-        rand::rng().fill(datagram.as_mut_slice());
-        if let Some(body) = datagram.get_mut(pad..pad + packet.len()) {
-            body.copy_from_slice(packet);
-            if let Some(slot) = body.get_mut(..4) {
-                slot.copy_from_slice(&header.to_le_bytes());
-            }
-            if (kind == INIT || kind == REPLY)
-                && let Some(macs) = self.peer(destination)
-            {
-                macs.stamp(body, kind == INIT);
-            }
+        let (prefix, rest) = datagram.split_at_mut(pad);
+        let (body, tail) = rest.split_at_mut(packet.len());
+        rand::rng().fill(prefix);
+        rand::rng().fill(tail);
+        body.copy_from_slice(packet);
+        if let Some(slot) = body.get_mut(..4) {
+            slot.copy_from_slice(&header.to_le_bytes());
+        }
+        if (kind == INIT || kind == REPLY)
+            && let Some(macs) = self.peer(destination)
+        {
+            macs.stamp(body, kind == INIT);
         }
         if let Some(mut cipher) = self.cipher(&datagram) {
             let covered = if kind == TRANSPORT {

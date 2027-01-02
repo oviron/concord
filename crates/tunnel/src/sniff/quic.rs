@@ -152,18 +152,19 @@ enum QuicState {
     Closed,
 }
 
+/// What the profile's own sniffing does with a name; `None` when it leaves the flow out.
+pub(super) type Configured = Option<(Arc<Policy>, DestOverride)>;
+
 pub(crate) struct QuicSniffer {
     state: QuicState,
-    policy: Arc<Policy>,
-    override_dest: DestOverride,
+    configured: Configured,
 }
 
 /// Lightweight result extracted when a [`QuicSniffer`] completes, allowing the 64 KiB
 /// reassembly buffer and initial keys to be dropped immediately.
 pub(crate) struct SniffOutcome {
     host: ValidatedHost,
-    policy: Arc<Policy>,
-    override_dest: DestOverride,
+    configured: Configured,
 }
 
 impl SniffOutcome {
@@ -172,26 +173,26 @@ impl SniffOutcome {
     }
 
     pub(crate) fn apply(&self, target: &mut SniffTarget<'_>) {
-        if !self.policy.is_skipped_domain(&self.host) {
-            replace_domain(target, &self.host, self.override_dest);
-        } else {
-            tracing::debug!(host = self.host.as_str(), "[Sniffer] skip sni");
+        match &self.configured {
+            Some((policy, override_dest)) if !policy.is_skipped_domain(&self.host) => {
+                replace_domain(target, &self.host, *override_dest);
+            }
+            _ => target.name_for_modules(&self.host),
         }
     }
 }
 
 impl QuicSniffer {
-    pub(super) fn new(policy: Arc<Policy>, override_dest: DestOverride) -> Self {
+    pub(super) fn new(configured: Configured) -> Self {
         QuicSniffer {
             state: QuicState::Waiting(Reassembler::default()),
-            policy,
-            override_dest,
+            configured,
         }
     }
 
     /// For a caller that wants the server name alone, whatever the sniffing policy leaves out.
     pub(crate) fn for_name() -> Self {
-        QuicSniffer::new(Arc::default(), DestOverride::KeepOriginal)
+        QuicSniffer::new(None)
     }
 
     pub(crate) fn feed(&mut self, packet: &[u8]) {
@@ -216,8 +217,7 @@ impl QuicSniffer {
         let host = ValidatedHost::parse(host)?;
         Some(SniffOutcome {
             host,
-            policy: self.policy.clone(),
-            override_dest: self.override_dest,
+            configured: self.configured.clone(),
         })
     }
 }

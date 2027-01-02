@@ -1,5 +1,5 @@
 //! Targets on which the host's VPN service creates the interface and hands the core its
-//! descriptor. The service also names and configures it, so the core knows neither its name
+//! descriptor. The service also names and configures it, so the core reports neither its name
 //! nor its index.
 
 use std::io;

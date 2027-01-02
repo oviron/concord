@@ -58,9 +58,50 @@ pub enum MeshPath {
     Relay,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshHttpsState {
+    Idle,
+    Issuing,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshHttpsFault {
+    Unsupported,
+    RateLimited,
+    Unreachable,
+    Storage,
+}
+
 dto! {
     pub struct MeshParams {
         pub network: MeshNetwork,
+    }
+
+    pub struct MeshSetHttpsParams {
+        pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub https: Option<MeshHttpsPermit>,
+    }
+
+    pub struct MeshHttpsPermit {
+        pub name: String,
+        pub to: u16,
+        /// The core writes no key while this is false, see `docs/compatibility.md`.
+        pub protected: bool,
+    }
+
+    pub struct MeshHttps {
+        pub state: MeshHttpsState,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fault: Option<MeshHttpsFault>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retry_at: Option<i64>,
     }
 
     pub struct MeshLoginParams {
@@ -112,6 +153,7 @@ dto! {
         /// The `id` of the exit node in use, empty for none.
         pub exit_node: String,
         pub peers: Vec<MeshPeer>,
+        pub https: MeshHttps,
     }
 
     pub struct MeshPingParams {

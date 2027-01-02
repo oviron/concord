@@ -373,17 +373,19 @@ async fn padded_host_defaults_share_one_history_and_live_updates_wait_for_apply_
             assert_eq!(delay(url).await.unwrap().url, first);
         }
     }
-    let states = rig
-        .control
-        .proxy_states(ProxyStatesParams {
-            names: Some(vec!["DIRECT".into()]),
-        })
-        .await
-        .unwrap();
-    let history = &states.proxies[0].extra;
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].url, first);
-    assert_eq!(history[0].history.len(), 5);
+    let tested = async |history| {
+        let names = Some(vec!["DIRECT".into()]);
+        let params = ProxyStatesParams { names, history };
+        let states = rig.control.proxy_states(params).await.unwrap();
+        states.proxies[0].extra.clone()
+    };
+    let all = tested(None).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].url, first);
+    assert_eq!(all[0].history.len(), 5);
+    let latest = tested(Some(1)).await;
+    assert_eq!(latest[0].url, first);
+    assert_eq!(latest[0].history, all[0].history[4..]);
 
     patch(format!(" {second} ")).await.unwrap();
     assert_eq!(delay(None).await.unwrap().url, second);
@@ -3699,7 +3701,7 @@ p = title=x
     assert_eq!(view.rules[0].line, 8);
     assert_eq!(
         view.rules[0].rule,
-        r"AND,((URL-REGEX,^https?://a\.test/x{1,2}),(USER-AGENT,Foo*))"
+        r#"AND,((URL-REGEX,"^https?://a\.test/x{1,2}"),(USER-AGENT,Foo*))"#
     );
     assert_eq!(
         view.rules[0].policy,

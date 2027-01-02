@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::BoxStream;
+use concord_common::sync::lock;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{
     ClientConnectionData, EchConfig, EchMode, Resumption, UnbufferedClientConnection,
@@ -113,7 +114,7 @@ pub(crate) fn client_config(
         tls13_only,
     };
     let keeper = policy.clone();
-    keeper.trust().shared_config(key, || {
+    lock(&keeper.trust().configs).shared(key, || {
         client_config_versions(policy, alpn, None, versions, None)
     })
 }

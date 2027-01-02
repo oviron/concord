@@ -225,7 +225,7 @@ impl AsyncDevice {
         mut read: impl FnMut() -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
         match &self.async_model {
-            AsyncModel::Async(dev) => dev.poll_read_with(cx, |_| read()),
+            AsyncModel::Async(dev) => dev.poll_read_with(cx, read),
             AsyncModel::Select(dev) => loop {
                 match read() {
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}

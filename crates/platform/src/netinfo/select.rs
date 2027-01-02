@@ -106,6 +106,7 @@ pub struct Subnet {
     pub name: String,
     pub addr: IpAddr,
     pub prefix: u8,
+    pub lan: bool,
 }
 
 impl Subnet {
@@ -264,6 +265,7 @@ mod tests {
             name: name.to_string(),
             addr: addr.parse().unwrap(),
             prefix,
+            lan: false,
         }
     }
 

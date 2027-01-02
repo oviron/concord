@@ -2,6 +2,8 @@ mod alloc;
 mod deadline;
 mod hardening;
 mod mesh;
+mod query_log;
+mod quic_close;
 pub(super) mod scripts;
 mod shared_dial;
 pub(super) mod support;
@@ -423,7 +425,7 @@ async fn running_out_of_descriptors_survives_the_batch_and_the_flight() {
 struct Rejecting;
 
 impl crate::UpstreamTunnel for Rejecting {
-    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn crate::UpstreamDialer> {
         self
     }
 }

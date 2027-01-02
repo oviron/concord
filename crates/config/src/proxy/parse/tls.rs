@@ -45,7 +45,7 @@ pub(super) fn reality_opts(f: &mut Fields<'_>) -> R<Option<RealityOpts>> {
     let out = RealityOpts {
         public_key: r.req_string("public-key")?,
         short_id: r.string("short-id")?,
-        support_x25519_mlkem768: r.boolean("support-x25519mlkem768")?,
+        support_x25519_mlkem768: r.opt_bool("support-x25519mlkem768")?.unwrap_or(true),
         client_version: r.string("client-version")?,
     };
     r.finish()?;
@@ -202,4 +202,34 @@ pub(super) fn plain_tls(f: &mut Fields<'_>) -> R<TlsOpts> {
         enabled: f.boolean("tls")?,
         ..certificates(f)?
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use serde_json::json;
+
+    use crate::proxy::ProxyKind;
+    use crate::{Capabilities, parse_proxy};
+
+    #[test]
+    fn a_reality_node_keeps_the_post_quantum_share_unless_told_not_to() {
+        for (written, offered) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let mut raw = json!({
+                "name": "r", "type": "vless", "server": "a.example.com", "port": 443, "uuid": "u",
+                "tls": true, "client-fingerprint": "chrome",
+                "reality-opts": {"public-key": "A".repeat(43)},
+            });
+            if let Some(written) = written {
+                raw["reality-opts"]["support-x25519mlkem768"] = json!(written);
+            }
+            let def = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap();
+            let ProxyKind::Vless(node) = def.kind else {
+                panic!("not vless")
+            };
+            let reality = node.tls.reality.unwrap();
+            assert_eq!(reality.support_x25519_mlkem768, offered, "{written:?}");
+        }
+    }
 }

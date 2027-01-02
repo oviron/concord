@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, MatchedRule, Route, UpstreamDialer, UpstreamRequest,
 };
 use concord_mitm::{Mitm, MitmEnv, RawConfig, UtcClock};
 use concord_platform::HomeDir;
@@ -62,7 +62,7 @@ impl UpstreamDialer for NoDial {
         &self,
         _: &InterceptFlow,
         _: &[Arc<str>],
-        _: Option<&RuleLabel>,
+        _: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>> {
         None
     }
@@ -94,6 +94,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
     let mitm = Mitm::new(MitmEnv {
         ceilings: None,
         memory: None,
+        reclaims_memory: false,
         home: Arc::new(HomeDir::new(home.path())),
         dialer: Arc::new(NoDial),
         clock: Arc::new(UtcClock),

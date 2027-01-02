@@ -507,6 +507,7 @@
       "REMATCH-NAME",
       "URL-REGEX",
       "USER-AGENT",
+      "PROTOCOL",
       "SCRIPT"
     ],
     "t2": []

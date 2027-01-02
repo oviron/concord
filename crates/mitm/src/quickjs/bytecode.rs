@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use bytes::Bytes;
 use rquickjs::{Ctx, Runtime, TypedArray, Value, qjs};
 
 /// What QuickJS threw while compiling or running, or why it could not start.
@@ -80,16 +81,16 @@ pub(super) fn compile_script(source: &str, memory_limit: usize) -> Result<Vec<u8
     }
 }
 
-/// Runs bytecode from [compile] as a global script of `ctx`.
+/// Runs bytecode from [compile] as a global script of `ctx`, letting it go once it is read.
 #[allow(
     unsafe_code,
     reason = "rquickjs 0.15 has no safe call for running script bytecode"
 )]
-pub(super) fn run(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(), Thrown> {
+pub(super) fn run(ctx: &Ctx<'_>, bytes: Bytes) -> Result<(), Thrown> {
     let raw = ctx.as_raw().as_ptr();
-    // SAFETY: `bytes` came from [compile] in this process, built against the same QuickJS. The
-    // function value is consumed by JS_EvalFunction, and its result is handed to a Value that
-    // frees it.
+    // SAFETY: `bytes` came from [compile] in this process, built against the same QuickJS, and
+    // JS_ReadObject copies what it keeps of them. The function value is consumed by
+    // JS_EvalFunction, and its result is handed to a Value that frees it.
     unsafe {
         let function = qjs::JS_ReadObject(
             raw,
@@ -97,6 +98,7 @@ pub(super) fn run(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(), Thrown> {
             bytes.len() as _,
             qjs::JS_READ_OBJ_BYTECODE as i32,
         );
+        drop(bytes);
         if qjs::JS_IsException(function) {
             return Err(thrown(ctx));
         }

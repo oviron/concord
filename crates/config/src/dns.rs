@@ -532,17 +532,7 @@ pub(crate) fn parse_filter_mode(text: &str) -> Result<FakeIpFilterMode> {
 }
 
 fn domain_rule(cond: &Cond) -> bool {
-    matches!(
-        cond,
-        Cond::Domain(_)
-            | Cond::DomainSuffix(_)
-            | Cond::DomainKeyword(_)
-            | Cond::DomainRegex(_)
-            | Cond::DomainWildcard(_)
-            | Cond::GeoSite(_)
-            | Cond::RuleSet(_)
-            | Cond::Match
-    )
+    cond.is_domain() || matches!(cond, Cond::GeoSite(_) | Cond::RuleSet(_) | Cond::Match)
 }
 
 fn fake_ip_rules(lines: &[String]) -> Result<Vec<RuleDef>> {

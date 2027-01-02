@@ -216,6 +216,7 @@ impl Rule {
             head,
             replacement,
             action,
+            same_host: false,
         }))
     }
 
@@ -225,6 +226,7 @@ impl Rule {
             pattern: self.pattern,
             conditions: self.conditions,
             action,
+            any_size: true,
         }))
     }
 
@@ -271,10 +273,10 @@ impl Rule {
 }
 
 fn script(path: &str, kind: ScriptKind) -> ScriptDef {
-    ScriptDef {
-        body_mode: ScriptBodyMode::Quantumult,
-        ..ScriptDef::new(String::new(), path.to_string(), kind)
-    }
+    let mut def = ScriptDef::new(String::new(), path.to_string(), kind);
+    def.body_mode = ScriptBodyMode::Quantumult;
+    def.set_format_defaults(10.0);
+    def
 }
 
 /// A cron expression of five or six fields, then the script.
@@ -334,8 +336,6 @@ pub(super) fn task(line: &str) -> Result<Option<ScriptDef>, Refusal> {
     if kind == ScriptKind::Event {
         def.event = EVENT_NETWORK_CHANGED.to_string();
     }
-    // Quantumult X sets a task no time limit; the core caps a script at 60 seconds.
-    def.timeout = Some(60.0);
     let mut key = String::new();
     for param in params.split(',').map(str::trim) {
         let value = match param.split_once('=') {

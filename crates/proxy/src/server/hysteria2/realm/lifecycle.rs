@@ -103,9 +103,6 @@ impl RealmRuntime {
 
     pub(super) async fn heartbeat_once(&self) -> Result<u64, super::control::ControlError> {
         let sid = self.session_tx.borrow().clone();
-        if sid.is_empty() {
-            return self.register_once().await;
-        }
         let updated = match self.discover_addresses(false).await {
             Ok(fresh) if fresh != *lock(&self.last_published) => Some(fresh),
             _ => None,

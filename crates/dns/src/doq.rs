@@ -6,6 +6,7 @@ use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
+use concord_common::FlowProtocol;
 use concord_common::addr::join_host_port;
 
 use crate::client::{Client, Params, checked, decode, encode, framed_query};
@@ -52,7 +53,7 @@ impl DoqClient {
     async fn dial(&self, cx: Cx) -> io::Result<Session> {
         let (socket, peer) = self
             .connector
-            .quic_socket(&self.host, self.port, cx)
+            .quic_socket(&self.host, self.port, FlowProtocol::Doq, cx)
             .await?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -123,6 +124,8 @@ impl Client for DoqClient {
 
 fn close(session: Option<Arc<Session>>) {
     if let Some(session) = session {
-        session.1.close(0u32.into(), b"");
+        let (endpoint, conn) = &*session;
+        conn.close(0u32.into(), b"");
+        endpoint.close(0u32.into(), b"");
     }
 }

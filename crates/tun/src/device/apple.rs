@@ -1,4 +1,41 @@
+use std::os::fd::AsRawFd;
+
+use super::gate::Gate;
 use super::*;
+
+pub(super) fn tune(device: &tun_rs::AsyncDevice) -> Option<Gate> {
+    let fd = device.as_raw_fd();
+    let interface = concord_platform::utun_index(fd)
+        .and_then(|index| Ok((index, concord_platform::utun_interface(index)?)));
+    let (index, interface) = match interface {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!("utun interface not read, so neither tuned nor gated: {err}");
+            return None;
+        }
+    };
+    if let Err(err) = concord_platform::utun_tune(fd, interface.mtu as usize) {
+        tracing::warn!("utun pending-packet limit not set: {err}");
+    }
+    concord_platform::utun_netif(fd).then(|| Gate::new(index, interface.taken))
+}
+
+impl TunDevice {
+    fn poll_room(&self, cx: &mut Context<'_>, wanted: usize) -> Poll<usize> {
+        match &self.gate {
+            Some(gate) => gate.poll_room(cx, wanted),
+            None => Poll::Ready(wanted),
+        }
+    }
+
+    fn settle(&self, sent: Result<usize, &io::Error>) {
+        match (&self.gate, sent) {
+            (Some(gate), Ok(packets)) => gate.sent(packets),
+            (Some(gate), Err(err)) if err.raw_os_error() == Some(libc::ENOSPC) => gate.refused(),
+            _ => {}
+        }
+    }
+}
 
 impl Device for TunDevice {
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -6,7 +43,10 @@ impl Device for TunDevice {
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
-        self.inner.poll_send(cx, packet)
+        ready!(self.poll_room(cx, 1));
+        let sent = ready!(self.inner.poll_send(cx, packet));
+        self.settle(sent.as_ref().map(|_| 1));
+        Poll::Ready(sent)
     }
 
     fn sends_parts(&self, len: usize) -> bool {
@@ -14,7 +54,12 @@ impl Device for TunDevice {
     }
 
     fn try_send_parts(&self, parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
-        self.inner.try_send_parts(parts)
+        if self.gate.as_ref().is_some_and(|gate| gate.room(1) == 0) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let sent = self.inner.try_send_parts(parts);
+        self.settle(sent.as_ref().map(|_| 1));
+        sent
     }
 
     const BATCH: usize = concord_platform::UTUN_BATCH;
@@ -27,7 +72,6 @@ impl Device for TunDevice {
         lens: &mut [usize],
     ) -> Poll<io::Result<usize>> {
         use std::io::IoSliceMut;
-        use std::os::fd::AsRawFd;
 
         let mut slots: [IoSliceMut<'_>; MAX_BATCH] =
             std::array::from_fn(|_| IoSliceMut::new(&mut []));
@@ -59,14 +103,16 @@ impl Device for TunDevice {
         packets: &[&[u8]],
         failed: &mut usize,
     ) -> Poll<usize> {
-        use std::os::fd::AsRawFd;
-
+        let room = ready!(self.poll_room(cx, packets.len()));
+        let packets = packets.get(..room).unwrap_or(packets);
         let small = packets
             .iter()
             .take_while(|packet| packet.len() <= concord_platform::UTUN_BATCH_FRAME)
             .count();
         if let Some(run) = packets.get(..small).filter(|run| run.len() > 1) {
-            match concord_platform::utun_send_batch(self.inner.as_raw_fd(), run) {
+            let sent = concord_platform::utun_send_batch(self.inner.as_raw_fd(), run);
+            self.settle(sent.as_ref().copied());
+            match sent {
                 Ok(0) => {}
                 Ok(sent) => return Poll::Ready(sent),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}

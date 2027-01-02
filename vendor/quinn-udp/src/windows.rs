@@ -156,6 +156,8 @@ impl UdpSocketState {
         match send(socket, transmit) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            // Concord: expected for MTU probes, as EMSGSIZE is in unix.rs.
+            Err(e) if e.raw_os_error() == Some(WinSock::WSAEMSGSIZE) => Ok(()),
             Err(e) => {
                 log_sendmsg_error(&self.last_send_error, e, transmit);
 

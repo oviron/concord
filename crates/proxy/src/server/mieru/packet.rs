@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant as StdInstant;
+use std::time::{Duration, Instant as StdInstant};
 
 use concord_common::Tasks;
 use concord_common::addr::{destination_for, unmap};
@@ -11,7 +11,7 @@ use concord_common::serve::{
     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
 };
 use concord_common::task::until_cancelled;
-use concord_platform::is_unconnected_icmp_report;
+use concord_platform::{is_lost_datagram, is_unconnected_icmp_report, next_backoff};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -139,6 +139,7 @@ async fn udp_loop(
     let table = Arc::new(Mutex::new(SessionTable::default()));
     let mut buf = vec![0u8; 2048];
     let mut clean = tokio::time::interval(TICK);
+    let mut delay = Duration::ZERO;
 
     loop {
         tokio::select! {
@@ -149,12 +150,17 @@ async fn udp_loop(
             got = socket.udp.socket().recv_from(&mut buf) => {
                 let (len, from) = match got {
                     Ok(got) => got,
-                    Err(err) if is_unconnected_icmp_report(&err) => continue,
+                    Err(err) if is_lost_datagram(&err) => continue,
                     Err(err) => {
                         tracing::debug!(%err, "mieru server: udp recv failed");
-                        break;
+                        delay = next_backoff(delay);
+                        match until_cancelled(die, tokio::time::sleep(delay)).await {
+                            Some(()) => continue,
+                            None => break,
+                        }
                     }
                 };
+                delay = Duration::ZERO;
                 let peer = SocketAddr::new(unmap(from.ip()), from.port());
                 let Some(raw) = buf.get(..len) else { continue };
                 let (shared, cx) = current.borrow().clone();

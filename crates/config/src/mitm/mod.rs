@@ -297,18 +297,12 @@ pub(crate) fn source_items(line: &str) -> Items<SourceEntryDef> {
     }
 }
 
-fn same_reads<T: PartialEq>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> bool {
-    lines
-        .iter()
-        .map(|line| &line.read)
-        .eq(other.iter().map(|line| &line.read))
-}
-
-fn same_text<T>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> bool {
-    fn written<T>(line: &MitmLine<T>) -> (&str, Option<&str>) {
-        (&*line.text, line.origin.as_deref())
-    }
-    lines.iter().map(written).eq(other.iter().map(written))
+fn same_lines<T: PartialEq>(lines: &[MitmLine<T>], other: &[MitmLine<T>], written: bool) -> bool {
+    lines.len() == other.len()
+        && lines.iter().zip(other).all(|(line, other)| {
+            line.read == other.read
+                && (!written || (&line.text, &line.origin) == (&other.text, &other.origin))
+        })
 }
 
 fn bad<'a, T>(
@@ -358,6 +352,10 @@ impl MitmDef {
     /// Whether `other` puts the same section in force: its lines read the same and come in
     /// the same order, wherever blank lines and comments put them and however they are spaced.
     pub fn reads_the_same(&self, other: &MitmDef) -> bool {
+        self.same(other, false)
+    }
+
+    fn same(&self, other: &MitmDef, written: bool) -> bool {
         let MitmDef {
             enable,
             skip_server_cert_verify,
@@ -385,51 +383,26 @@ impl MitmDef {
             && *ca_fingerprint == other.ca_fingerprint
             && *h2 == other.h2
             && *limits == other.limits
-            && same_reads(hostname, &other.hostname)
-            && same_reads(hostname_disabled, &other.hostname_disabled)
-            && same_reads(
+            && same_lines(hostname, &other.hostname, written)
+            && same_lines(hostname_disabled, &other.hostname_disabled, written)
+            && same_lines(
                 skip_server_cert_verify_hostname,
                 &other.skip_server_cert_verify_hostname,
+                written,
             )
-            && same_reads(client_source_address, &other.client_source_address)
-            && same_reads(url_rewrite, &other.url_rewrite)
-            && same_reads(header_rewrite, &other.header_rewrite)
-            && same_reads(body_rewrite, &other.body_rewrite)
-            && same_reads(map_local, &other.map_local)
-            && same_reads(request_body_mock, &other.request_body_mock)
-            && same_reads(script, &other.script)
+            && same_lines(client_source_address, &other.client_source_address, written)
+            && same_lines(url_rewrite, &other.url_rewrite, written)
+            && same_lines(header_rewrite, &other.header_rewrite, written)
+            && same_lines(body_rewrite, &other.body_rewrite, written)
+            && same_lines(map_local, &other.map_local, written)
+            && same_lines(request_body_mock, &other.request_body_mock, written)
+            && same_lines(script, &other.script, written)
     }
 
     /// As [MitmDef::reads_the_same], and each line is also written the same and comes from
     /// the same module, so what is said of a line names it as `other` does.
     pub fn written_the_same(&self, other: &MitmDef) -> bool {
-        let MitmDef {
-            hostname,
-            hostname_disabled,
-            skip_server_cert_verify_hostname,
-            client_source_address,
-            url_rewrite,
-            header_rewrite,
-            body_rewrite,
-            map_local,
-            request_body_mock,
-            script,
-            ..
-        } = self;
-        self.reads_the_same(other)
-            && same_text(hostname, &other.hostname)
-            && same_text(hostname_disabled, &other.hostname_disabled)
-            && same_text(
-                skip_server_cert_verify_hostname,
-                &other.skip_server_cert_verify_hostname,
-            )
-            && same_text(client_source_address, &other.client_source_address)
-            && same_text(url_rewrite, &other.url_rewrite)
-            && same_text(header_rewrite, &other.header_rewrite)
-            && same_text(body_rewrite, &other.body_rewrite)
-            && same_text(map_local, &other.map_local)
-            && same_text(request_body_mock, &other.request_body_mock)
-            && same_text(script, &other.script)
+        self.same(other, true)
     }
 
     /// The lines that cannot be read, list by list in the order the engine reads them.

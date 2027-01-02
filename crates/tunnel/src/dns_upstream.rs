@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use async_trait::async_trait;
 use concord_common::packet::PacketSession;
 use concord_common::sync::lock;
-use concord_common::{Address, BoxStream, InboundKind, io_error};
+use concord_common::{Address, BoxStream, FlowProtocol, InboundKind, io_error};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 use tokio_util::sync::CancellationToken;
 
@@ -111,10 +111,11 @@ impl Seat {
 }
 
 impl UpstreamTunnel for DnsUpstream {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, carries: FlowProtocol) -> Arc<dyn UpstreamDialer> {
         Arc::new(Dialing {
             held: self.seat.hold(),
             mesh_use: self.mesh_use,
+            carries,
         })
     }
 }
@@ -122,6 +123,7 @@ impl UpstreamTunnel for DnsUpstream {
 struct Dialing {
     held: Option<Held>,
     mesh_use: MeshUse,
+    carries: FlowProtocol,
 }
 
 impl Dialing {
@@ -142,6 +144,7 @@ impl Dialing {
             mesh_use: self.mesh_use,
             live: held.live,
             lookup,
+            carries: Some(self.carries),
         };
         Ok((held, own))
     }

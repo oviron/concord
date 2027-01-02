@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, FlowName, InterceptFlow, Offer, Route, RouteDecision, RoutePlan,
-    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, FlowName, InterceptFlow, MatchedRule, Offer, Route, RouteDecision,
+    RoutePlan, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network, Tasks};
 use concord_mitm::{Mitm, MitmEnv, PrepareTarget, RawConfig, UtcClock};
@@ -137,7 +137,7 @@ impl UpstreamDialer for Origin {
         &self,
         _: &InterceptFlow,
         _: &[Arc<str>],
-        _: Option<&RuleLabel>,
+        _: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>> {
         None
     }
@@ -153,6 +153,7 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
     let mitm = Mitm::new(MitmEnv {
         ceilings: None,
         memory: None,
+        reclaims_memory: false,
         home: Arc::new(HomeDir::new(home.path())),
         dialer: Arc::new(Origin(response.into())),
         clock: Arc::new(UtcClock),
@@ -192,10 +193,12 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
             Address::Domain(name, _) => FlowName::Given(name.clone()),
             Address::Socket(_) => FlowName::Unnamed,
         },
+        module_name: Default::default(),
         dst_ip: None,
         port: 80,
         timing: ConnTiming::start(),
         dns_queries: Vec::new(),
+        carries: None,
     };
     let (mut client, server) = tokio::io::duplex(64 << 10);
     let interceptor = mitm.interceptor();

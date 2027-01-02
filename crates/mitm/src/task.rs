@@ -15,7 +15,6 @@ use crate::engine::{Core, MitmEngine};
 use crate::script::{
     ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptKind, ScriptResult,
 };
-use crate::shortage::Unrun;
 
 /// The schedule reads the wall clock at least this often, because timers run
 /// on the monotonic clock, which stops while the device sleeps.
@@ -88,8 +87,8 @@ impl MitmEngine {
         let crons: Vec<usize> = self
             .core
             .config
-            .rules
             .scripts
+            .all()
             .iter()
             .enumerate()
             .filter(|(_, script)| script.kind == ScriptKind::Cron)
@@ -116,7 +115,7 @@ impl MitmEngine {
         if !self.is_started() {
             return;
         }
-        for &index in self.core.config.rules.event_scripts(event) {
+        for &index in self.core.config.scripts.on_event(event) {
             let (core, tasks) = (self.core.clone(), self.tasks.clone());
             let event = event.to_string();
             self.core.tasks.spawn(async move {
@@ -130,7 +129,7 @@ impl MitmEngine {
 
     pub async fn run_script(&self, name: &str) -> Result<ScriptOutput, ScriptRunError> {
         let mut found = None;
-        for (index, candidate) in self.core.config.rules.scripts.iter().enumerate() {
+        for (index, candidate) in self.core.config.scripts.all().iter().enumerate() {
             if !candidate.is_task() || candidate.name != name {
                 continue;
             }
@@ -142,7 +141,7 @@ impl MitmEngine {
         let Some(index) = found else {
             return Err(ScriptRunError::NotFound(name.to_string()));
         };
-        let script = &self.core.config.rules.scripts[index];
+        let script = &self.core.config.scripts.all()[index];
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = lines.clone();
         let kind = script.kind;
@@ -193,7 +192,7 @@ async fn schedule(core: Arc<Core>, tasks: Arc<Tasks>, crons: Vec<usize>, stop: C
     let schedules: Vec<(usize, &crate::cron::CronSchedule)> = crons
         .iter()
         .filter_map(|index| {
-            let script = core.config.rules.scripts.get(*index)?;
+            let script = core.config.scripts.all().get(*index)?;
             Some((*index, script.cron.as_ref()?))
         })
         .collect();
@@ -230,13 +229,11 @@ async fn run_task(
     index: usize,
     fill: impl FnOnce(&mut ScriptInvocation),
 ) -> Result<ScriptResult, ScriptError> {
-    let Some(script) = core.config.rules.scripts.get(index) else {
+    let Some(script) = core.config.scripts.all().get(index) else {
         return Err(ScriptError("the script is gone".to_string()));
     };
     let registered = {
         let mut inner = lock(&tasks.inner);
-        core.check_script_pressure(script.kind)
-            .map_err(|why| ScriptError::from(Unrun::Short(why)))?;
         inner.running.insert(index)
     };
     if !registered {

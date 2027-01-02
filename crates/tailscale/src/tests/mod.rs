@@ -1,5 +1,7 @@
 //! Whole nodes against the fake control server and relay, over loopback.
 
+mod https;
+mod idle;
 mod lock;
 mod login;
 mod network;
@@ -30,7 +32,8 @@ use ts_keys::{MachineKeyPair, NodeKeyPair};
 
 use crate::testing::{Device, FakeControl, FakeRelay, TestEnv};
 use crate::{
-    BackendState, DeviceDns, Env, Inbound, Node, NodeConfig, NodeError, NodeView, Secret, Started,
+    BackendState, DeviceDns, Env, HttpsAccess, Inbound, Node, NodeConfig, NodeError, NodeView,
+    Secret, Started,
 };
 
 /// The key the recorded Go states were signed in with.
@@ -110,6 +113,9 @@ struct Machine {
     ephemeral: bool,
     accept_routes: bool,
     exit_node: String,
+    https: HttpsAccess,
+    /// Whether its nodes hear UDP, unlike those on [`DeafUdp`].
+    hears_udp: bool,
 }
 
 impl Machine {
@@ -123,6 +129,8 @@ impl Machine {
             ephemeral: false,
             accept_routes: false,
             exit_node: String::new(),
+            https: HttpsAccess::default(),
+            hears_udp: false,
         }
     }
 
@@ -142,13 +150,18 @@ impl Machine {
             accept_routes: self.accept_routes,
             exit_node: self.exit_node.clone(),
             exit_node_allow_lan_access: false,
+            https: self.https.clone(),
         }
     }
 
     fn start(&self) -> Running {
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
-        let env = Arc::new(DeafUdp(self.env.clone()));
+        let env: Arc<dyn Env> = if self.hears_udp {
+            self.env.clone()
+        } else {
+            Arc::new(DeafUdp(self.env.clone()))
+        };
         let stop = CancellationToken::new();
         let Started {
             node,

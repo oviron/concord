@@ -83,6 +83,8 @@ pub struct TlsOptions {
     /// Read by the plain rustls hello alone: a fingerprint, REALITY and JLS bring their own.
     pub tls13_only: bool,
     pub name_cert_verify: Option<String>,
+    /// Checks the chain alone, where neither `name_cert_verify` nor `fingerprint` is set.
+    pub any_cert_name: bool,
     /// SHA-256 certificate pin, hex with optional colons.
     pub fingerprint: Option<String>,
     /// Client certificate and key: inline PEM text.

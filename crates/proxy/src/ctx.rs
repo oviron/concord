@@ -71,11 +71,6 @@ impl BuildCtx {
         self
     }
 
-    pub fn with_loopback(mut self, guard: Option<Arc<LoopbackGuard>>) -> Self {
-        self.loopback = guard;
-        self
-    }
-
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::waiters::Ticket;
-use concord_common::{Address, BoxStream, Initiator, PacketBuf, PacketSession};
+use concord_common::{Address, BoxStream, FlowProtocol, Initiator, PacketBuf, PacketSession};
 use concord_config::hosts::HostsConfig;
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
@@ -63,6 +63,7 @@ struct Path {
     udp: Arc<UdpDialer>,
     links: Mutex<Vec<Arc<Link>>>,
     new_are_open: AtomicBool,
+    carried: Mutex<Vec<FlowProtocol>>,
 }
 
 impl Path {
@@ -85,7 +86,8 @@ impl Path {
 }
 
 impl UpstreamTunnel for Path {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, carries: FlowProtocol) -> Arc<dyn UpstreamDialer> {
+        lock(&self.carried).push(carries);
         self
     }
 }
@@ -176,6 +178,7 @@ async fn rig_asked_as(protocol: &str, listen: Option<&str>) -> Rig {
         udp: UdpDialer::new(&["node"]),
         links: Mutex::default(),
         new_are_open: AtomicBool::new(true),
+        carried: Mutex::default(),
     });
     let asked = Arc::new(AtomicUsize::new(0));
     let handler: Handler = Arc::new({
@@ -190,18 +193,22 @@ async fn rig_asked_as(protocol: &str, listen: Option<&str>) -> Rig {
         }
     });
     let addr = match protocol {
+        "http" => serve_doh(handler).await.addr,
         "h1" => serve_https(false, handler).await,
         "h2" => serve_https(true, handler).await,
         "h3" => serve_h3(handler).await.addr,
         "doq" => serve_quic(handler).await.addr,
         "dot" => serve_tls(handler).await.addr,
+        "tcp" => serve_tcp(handler).await.addr,
         _ => panic!("unknown protocol"),
     };
     path.server.set(addr).unwrap();
     let url = match protocol {
+        "http" => format!("http://{addr}/dns-query"),
         "h1" | "h2" => format!("https://{addr}/dns-query"),
         "h3" => format!("https://{addr}/dns-query#h3=true"),
         "doq" => format!("quic://{addr}"),
+        "tcp" => format!("tcp://{addr}"),
         _ => format!("tls://{addr}"),
     };
     let joint = if url.contains('#') { '&' } else { '#' };
@@ -286,6 +293,28 @@ pub(super) async fn pass(time: Duration) {
 async fn timed_out(query: JoinHandle<io::Result<Message>>) {
     let err = query.await.unwrap().unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+}
+
+#[tokio::test]
+async fn a_query_says_what_it_goes_over() {
+    for (protocol, carries) in [
+        ("http", FlowProtocol::Http),
+        ("h1", FlowProtocol::Doh),
+        ("h2", FlowProtocol::Doh),
+        ("h3", FlowProtocol::Doh3),
+        ("doq", FlowProtocol::Doq),
+        ("dot", FlowProtocol::Dot),
+        ("tcp", FlowProtocol::Dns),
+    ] {
+        let rig = rig(protocol).await;
+        rig.answers("a.test").await;
+        let carried = lock(&rig.path.carried).clone();
+        assert!(!carried.is_empty(), "{protocol}");
+        assert!(
+            carried.iter().all(|it| *it == carries),
+            "{protocol}: {carried:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use concord_common::intercept::Offer;
+use concord_common::pressure::MemoryPressure;
 use concord_common::sync::lock;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::capture::BodyPart;
-use crate::limits::{PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use crate::script::testkit::{FakeRuntime, granted_program, sync_program};
 use crate::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, ScriptError, ScriptProgram, ScriptResponse,
@@ -287,7 +287,7 @@ async fn a_script_runs_only_on_the_heads_its_conditions_match() {
 }
 
 #[tokio::test]
-async fn pressure_sheds_scripts_then_bodies_and_new_connections() {
+async fn scripts_rewrites_and_new_connections_go_on_however_short_memory_runs() {
     let counted = Arc::new(AtomicUsize::new(0));
     let program = {
         let counted = counted.clone();
@@ -305,51 +305,17 @@ async fn pressure_sheds_scripts_then_bodies_and_new_connections() {
         "body-rewrite": [r"http-response ^https://example\.test/ world there"],
     }))
     .await;
-    let mut client = rig.client().await;
-    client.get("/a").await;
-    assert_eq!(counted.load(Ordering::SeqCst), 1);
-
-    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-    let request = client.request("POST", "/b", &[], "hello world");
-    assert!(
-        client
-            .send(request)
-            .await
-            .unwrap()
-            .text()
-            .ends_with("|hello there"),
-        "bodies are still rewritten"
-    );
-    assert_eq!(counted.load(Ordering::SeqCst), 1, "scripts are paused");
-
-    rig.mitm.set_pressure(PRESSURE_RELAY);
-    let request = client.request("POST", "/c", &[], "hello world");
-    assert!(
-        client
-            .send(request)
-            .await
-            .unwrap()
-            .text()
-            .ends_with("|hello world"),
-        "an open connection goes on without its bodies"
-    );
-    assert!(
-        !rig.mitm
-            .engine()
-            .unwrap()
-            .core
-            .match_tcp(&flow("example.test", 443)),
-        "decrypting under the relay level"
-    );
-    let (_near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    drop(_near);
-    match tokio::time::timeout(Duration::from_secs(10), offer)
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        Offer::Declined { .. } => {}
-        _ => panic!("a relay level takes no new connection"),
+    let mut open = rig.client().await;
+    let levels = [MemoryPressure::Warning, MemoryPressure::Critical];
+    for (at, level) in levels.into_iter().enumerate() {
+        rig.mitm.set_pressure(level);
+        let mut new = rig.client().await;
+        for client in [&mut open, &mut new] {
+            let request = client.request("POST", "/", &[], "hello world");
+            let text = client.send(request).await.unwrap().text();
+            assert!(text.ends_with("|hello there"), "{level:?}: {text}");
+        }
+        assert_eq!(counted.load(Ordering::SeqCst), 2 * (at + 1), "{level:?}");
     }
 }
 
@@ -2447,23 +2413,6 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
         format!("example.test|/big||{over_max}+script")
     );
     assert_eq!(bodies.available_permits(), 256);
-
-    let count_before = lock(&seen).len();
-    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-    let req = client.request("POST", "/same", &[], "hello foo");
-    assert_eq!(
-        client.send(req).await.unwrap().text(),
-        "example.test|/same||hello bar"
-    );
-    assert_eq!(lock(&seen).len(), count_before);
-
-    rig.mitm.set_pressure(PRESSURE_RELAY);
-    let req = client.request("POST", "/same", &[], "hello foo");
-    assert_eq!(
-        client.send(req).await.unwrap().text(),
-        "example.test|/same||hello foo"
-    );
-    assert_eq!(lock(&seen).len(), count_before);
 }
 
 struct HoldProgram {
@@ -2488,138 +2437,42 @@ impl ScriptProgram for HoldProgram {
 }
 
 #[tokio::test]
-async fn tasks_skipped_under_pressure_do_not_run_when_a_slot_opens() {
-    use futures_util::FutureExt;
-
-    let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut runtime = FakeRuntime::default();
-    runtime.0.insert("task".into(), recording(runs.clone()));
-    let rig = rig_dialing(([127, 0, 0, 1], 0).into(), Some(Arc::new(runtime)));
-    write_scripts(&rig, &["task"]);
-    let errors = rig
-        .config(json!({
-            "enable": true,
-            "limits": { "script-concurrency": 1 },
-            "script": [
-                r#"Tick = type=cron, cronexp="0 * * * *", script-path=task.js"#,
-                format!("Net = type=event, event-name={EVENT_NETWORK_CHANGED}, script-path=task.js"),
-                "Tool = type=generic, script-path=task.js",
-            ],
-        }))
-        .await;
-    assert!(errors.is_empty(), "{errors:?}");
-    let engine = rig.mitm.engine().unwrap();
-    for name in ["Tick", "Net", "Tool"] {
-        let slot = engine
-            .core
-            .shared
-            .script_pool
-            .enter(Duration::ZERO)
-            .await
-            .unwrap();
-        rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-        let mut run = std::pin::pin!(engine.run_script(name));
-        let first = run.as_mut().now_or_never();
-        rig.mitm.set_pressure(PRESSURE_NONE);
-        drop(slot);
-        let immediate = first.is_some();
-        let output = match first {
-            Some(done) => done,
-            None => run.await,
-        }
-        .unwrap();
-        assert_eq!(lock(&runs).len(), 0, "{name} ran after pressure cleared");
-        assert!(
-            immediate && output.error.contains("memory is short"),
-            "{output:?}"
-        );
-
-        assert!(engine.run_script(name).await.unwrap().error.is_empty());
-        assert_eq!(lock(&runs).len(), 1);
-        lock(&runs).clear();
-    }
-}
-
-#[tokio::test]
-async fn memory_pressure_pauses_task_scripts_but_not_rule_or_dns_ones() {
+async fn task_rule_and_dns_scripts_run_however_short_memory_runs() {
     use concord_common::scripts::{DnsScriptAnswer, RuleScriptRequest};
-    use futures_util::FutureExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let runs = Arc::new(AtomicUsize::new(0));
-    let counted = |value: &'static str| {
-        let runs = runs.clone();
+    let value = |value: &'static str| {
         sync_program(move |_| {
-            runs.fetch_add(1, Ordering::SeqCst);
             Ok(ScriptResult {
                 value: value.as_bytes().to_vec(),
                 ..ScriptResult::default()
             })
         })
     };
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (server, rig) = scripted(vec![
-        ("task", counted("\"ran\"")),
-        ("rule", counted(r#"{"matched":true}"#)),
-        ("dns", counted(r#"{"address":"192.0.2.1"}"#)),
-        (
-            "hold",
-            Arc::new(HoldProgram {
-                entered: entered.clone(),
-                release: release.clone(),
-                value: "",
-            }),
-        ),
+    let (_server, rig) = scripted(vec![
+        ("task", value("\"ran\"")),
+        ("rule", value(r#"{"matched":true}"#)),
+        ("dns", value(r#"{"address":"192.0.2.1"}"#)),
     ])
     .await;
     let errors = rig
         .config(json!({
             "enable": true,
-            "limits": { "script-concurrency": 1 },
             "script": [
                 "Task = type=generic, script-path=task.js",
                 "Rule = type=rule, script-path=rule.js",
                 "Dns = type=dns, script-path=dns.js",
-                "Hold = type=generic, script-path=hold.js",
             ],
         }))
         .await;
     assert!(errors.is_empty(), "{errors:?}");
     let hooks = rig.mitm.script_hooks();
-    let request = RuleScriptRequest::default();
-
-    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-    let output = rig.mitm.run_script("Task").await.unwrap();
-    assert!(output.error.contains("memory is short"), "{}", output.error);
-    assert_eq!(runs.load(Ordering::SeqCst), 0);
-    assert!(hooks.rule("Rule", &request).await);
-    assert_ne!(
-        hooks.dns("Dns", "example.test").await,
-        DnsScriptAnswer::Resolve
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-
-    rig.mitm.set_pressure(PRESSURE_NONE);
-    assert_eq!(rig.mitm.run_script("Task").await.unwrap().error, "");
-    assert_eq!(runs.load(Ordering::SeqCst), 3);
-
-    let engine = rig.mitm.engine().unwrap();
-    let holder = tokio::spawn(async move { engine.run_script("Hold").await });
-    entered.notified().await;
-    let mut waiter = std::pin::pin!(rig.mitm.run_script("Task"));
-    assert!(waiter.as_mut().now_or_never().is_none());
-    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-    release.notify_one();
-    holder.await.unwrap().unwrap();
-    let output = waiter.await.unwrap();
-    assert!(
-        output.error.contains("memory is short"),
-        "it was already waiting for the slot: {:?}",
-        output.error
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 3);
-    drop(server);
+    for level in [MemoryPressure::Warning, MemoryPressure::Critical] {
+        rig.mitm.set_pressure(level);
+        assert_eq!(rig.mitm.run_script("Task").await.unwrap().error, "");
+        assert!(hooks.rule("Rule", &RuleScriptRequest::default()).await);
+        let answer = hooks.dns("Dns", "example.test").await;
+        assert_ne!(answer, DnsScriptAnswer::Resolve, "{level:?}");
+    }
 }
 
 #[tokio::test]
@@ -3161,6 +3014,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
         MitmEnv {
             ceilings: None,
             memory: None,
+            reclaims_memory: false,
             home: Arc::new(HomeDir::new(home.path())),
             dialer: TestDialer::new(server.addr),
             clock: Arc::new(UtcClock),
@@ -3208,7 +3062,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
         script_memory: 480 << 20,
         capture_entries: 2000,
         capture_bytes: 64 << 20,
-        script_body: 80 << 20,
+        unsized_body: 10 << 20,
     };
     assert_eq!(mitm.engine().unwrap().core.config.limits, expected);
 
@@ -3370,6 +3224,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     let mitm = Arc::new(Mitm::new(MitmEnv {
         ceilings: None,
         memory: None,
+        reclaims_memory: false,
         home,
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
@@ -3573,6 +3428,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     let env = MitmEnv {
         ceilings: None,
         memory: None,
+        reclaims_memory: false,
         home,
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
@@ -3946,6 +3802,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
         MitmEnv {
             ceilings: None,
             memory: None,
+            reclaims_memory: false,
             home,
             dialer,
             clock: Arc::new(UtcClock),
@@ -4739,13 +4596,11 @@ async fn gzip_unchanged_reuses_permit_for_script_and_request_script_101_is_rejec
 }
 
 #[tokio::test]
-async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops_the_script() {
+async fn rest_topup_across_reload_shrink_does_not_wait() {
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
     let reload_done = Arc::new(Notify::new());
-    let pressure_raised = Arc::new(Notify::new());
-    let chunk1_sent_p = Arc::new(Notify::new());
 
     let expected_96: Vec<u8> = [b'a'; 40]
         .into_iter()
@@ -4757,41 +4612,28 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
     let h1_addr = h1_listener.local_addr().unwrap();
     let h1_srv = tokio::spawn({
         let reload_done = Arc::clone(&reload_done);
-        let pressure_raised = Arc::clone(&pressure_raised);
-        let chunk1_sent_p = Arc::clone(&chunk1_sent_p);
         async move {
-            for _ in 0..2 {
-                let (mut sock, _) = h1_listener.accept().await.unwrap();
-                let buf = read_request_head(&mut sock).await;
-                let head = String::from_utf8_lossy(&buf);
-                sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-                if head.starts_with("GET /reload-shrink ") {
-                    sock.write_all(b"28\r\n").await.unwrap();
-                    sock.write_all(&[b'a'; 40]).await.unwrap();
-                    sock.write_all(b"\r\n").await.unwrap();
-                    sock.flush().await.unwrap();
-                    reload_done.notified().await;
-                    for chunk in [&[b'b'; 40][..], &[b'c'; 16][..]] {
-                        sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                            .await
-                            .unwrap();
-                        sock.write_all(chunk).await.unwrap();
-                        sock.write_all(b"\r\n").await.unwrap();
-                    }
-                    sock.write_all(b"0\r\n\r\n").await.unwrap();
-                } else {
-                    sock.write_all(b"5\r\nhello\r\n").await.unwrap();
-                    sock.flush().await.unwrap();
-                    chunk1_sent_p.notify_one();
-                    pressure_raised.notified().await;
-                    sock.write_all(b"6\r\n-world\r\n0\r\n\r\n").await.unwrap();
-                }
-                let _ = sock.shutdown().await;
+            let (mut sock, _) = h1_listener.accept().await.unwrap();
+            read_request_head(&mut sock).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(b"28\r\n").await.unwrap();
+            sock.write_all(&[b'a'; 40]).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            reload_done.notified().await;
+            for chunk in [&[b'b'; 40][..], &[b'c'; 16][..]] {
+                sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                sock.write_all(chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
             }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            let _ = sock.shutdown().await;
         }
     });
 
@@ -4833,14 +4675,13 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
                     ],
                     "script": [
                         r"R = type=http-response, pattern=^http://example\.test/reload-shrink, requires-body=1, max-size=-1, script-path=s.js",
-                        r"P = type=http-response, pattern=^http://example\.test/pressure-rises, requires-body=1, max-size=64, script-path=s.js",
                     ],
             })).await;
             assert!(errors.is_empty(), "{errors:?}");
         }
     };
 
-    // 1. Cross-reload shrink: Gen 1 rewrite holds 64 B, reload shrinks pool 128 -> 96 while Gen 1
+    // Gen 1 rewrite holds 64 B, reload shrinks pool 128 -> 96 while Gen 1
     //    script wants 128; top-up must fail immediately without BODY_WAIT and stream 96 B untouched.
     apply_cfg(128).await;
     let engine1 = rig.mitm.engine().unwrap();
@@ -4872,34 +4713,6 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
     let (payload1, _, _) = parse_h1_chunked(split_head(&wire1).1);
     assert_eq!(payload1, expected_96);
     assert!(eventually(|| engine1.core.shared.bodies.used() == 0).await);
-
-    // 2. Pressure raised mid-body-read: the script does not start and the whole body goes on.
-    let (mut client2, mitm_side2) = tokio::io::duplex(64 * 1024);
-    let interceptor2 = rig.mitm.interceptor();
-    let serve2 = tokio::spawn(async move {
-        let offer2 = interceptor2
-            .offer(
-                &flow("example.test", 80),
-                Box::new(mitm_side2),
-                b"GET /pressure-rises HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
-                    .to_vec(),
-            )
-            .await;
-        assert!(matches!(finish_offer(offer2).await, Offer::Taken));
-    });
-    chunk1_sent_p.notified().await;
-    assert!(eventually(|| engine1.core.shared.bodies.used() == 64).await);
-    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
-    pressure_raised.notify_one();
-
-    let mut wire2 = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), client2.read_to_end(&mut wire2))
-        .await
-        .unwrap()
-        .unwrap();
-    serve2.await.unwrap();
-    assert_eq!(script_runs.load(Ordering::SeqCst), 0);
-    assert_eq!(split_head(&wire2).1, b"hello-world");
 
     h1_srv.await.unwrap();
 }
@@ -5070,7 +4883,7 @@ mod returned_bodies {
         let rig = rig_for(&server, None);
         returning(&rig, "http-response", "$done({body: 'y'})").await;
         let core = rig.mitm.engine().unwrap().core.clone();
-        let mut scripts = core.config.rules.scripts.iter();
+        let mut scripts = core.config.scripts.all().iter();
         let script = scripts.find(|script| script.name == "S").unwrap();
         let dial = Arc::new(crate::quickjs::tests::Loopback(None));
         let mut invocation = crate::script::ScriptInvocation::base(dial);

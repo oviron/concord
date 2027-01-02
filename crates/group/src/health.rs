@@ -257,6 +257,15 @@ impl NodeHealth {
 
     /// The global state and each tested URL's, URLs in sorted order.
     pub fn snapshot(&self) -> HealthSnapshot {
+        self.latest(usize::MAX)
+    }
+
+    /// As [`Self::snapshot`], with at most `most` of the latest results in each history.
+    pub(crate) fn latest(&self, most: usize) -> HealthSnapshot {
+        let latest = |history: &VecDeque<DelayRecord>| {
+            let older = history.len().saturating_sub(most);
+            history.range(older..).copied().collect()
+        };
         let inner = self.lock();
         let mut extra: Vec<UrlHealth> = inner
             .extra
@@ -264,13 +273,13 @@ impl NodeHealth {
             .map(|(url, state)| UrlHealth {
                 url: url.to_string(),
                 alive: state.alive,
-                history: state.history.iter().copied().collect(),
+                history: latest(&state.history),
             })
             .collect();
         extra.sort_by(|a, b| a.url.cmp(&b.url));
         HealthSnapshot {
             alive: inner.global.alive,
-            history: inner.global.history.iter().copied().collect(),
+            history: latest(&inner.global.history),
             extra,
         }
     }

@@ -8,7 +8,7 @@ use crate::wire::register::{
 };
 
 const REGISTER_PATH: &str = "/machine/register";
-const MAX_ANSWER_BYTES: usize = 1 << 20;
+pub(super) const MAX_ANSWER_BYTES: usize = 1 << 20;
 const LOGOUT_EXPIRY: time::Duration = time::Duration::seconds(123);
 
 pub(crate) struct Registration<'a> {

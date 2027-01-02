@@ -103,15 +103,15 @@ impl AsyncDevice {
 
     /// Poll-style read: runs `op` when the device is readable, or when it only
     /// reports an error so that the operation can return it.
-    // Concord: visible to the macOS wrapper, which exposes it.
-    pub(crate) fn poll_read_with<R>(
+    // Concord: public, and without the device argument, as on the macOS wrapper.
+    pub fn poll_read_with<R>(
         &self,
         cx: &mut Context<'_>,
-        mut op: impl FnMut(&DeviceImpl) -> io::Result<R>,
+        mut op: impl FnMut() -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
         loop {
             match self.0.poll_read_ready(cx) {
-                Poll::Ready(Ok(mut guard)) => match guard.try_io(|fd| op(fd.get_ref())) {
+                Poll::Ready(Ok(mut guard)) => match guard.try_io(|_| op()) {
                     Ok(result) => return Poll::Ready(result),
                     Err(_would_block) => continue,
                 },
@@ -121,7 +121,7 @@ impl AsyncDevice {
             match self.poll_error_ready(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => match self.try_read_io(&mut op) {
+                Poll::Ready(Ok(())) => match self.try_read_io(|_| op()) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     result => return Poll::Ready(result),
                 },
@@ -180,7 +180,7 @@ impl AsyncDevice {
     ///
     /// This function may encounter any standard I/O error except `WouldBlock`.
     pub fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.poll_read_with(cx, |dev| dev.recv(buf))
+        self.poll_read_with(cx, || self.0.get_ref().recv(buf))
     }
 
     /// Like [`poll_recv`](Self::poll_recv) but reads into uninitialised memory.
@@ -190,7 +190,7 @@ impl AsyncDevice {
         cx: &mut Context<'_>,
         buf: &mut UninitSlice,
     ) -> Poll<io::Result<usize>> {
-        self.poll_read_with(cx, |dev| dev.recv_uninit(buf))
+        self.poll_read_with(cx, || self.0.get_ref().recv_uninit(buf))
     }
 
     /// Polls the I/O handle for writability.

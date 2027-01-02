@@ -131,6 +131,7 @@ impl Conn {
     async fn receive(&mut self) -> std::io::Result<()> {
         let mut meta = Vec::new();
         let mut data = Vec::new();
+        let mut packet = Vec::new();
         loop {
             let len = match self.reader.read_u16().await {
                 Ok(len) => usize::from(len),
@@ -187,7 +188,8 @@ impl Conn {
                 NETWORK_TCP => deliver(&self.budget, &to, &data).await,
                 _ => {
                     let addr = destination.as_ref().unwrap_or(&to.destination);
-                    let mut packet = vec![0; VMESS.len(addr)];
+                    packet.clear();
+                    packet.resize(VMESS.len(addr), 0);
                     VMESS.write_into(addr, &mut packet)?;
                     packet.extend_from_slice(&(len as u16).to_be_bytes());
                     packet.extend_from_slice(&data);
@@ -387,24 +389,27 @@ impl Pump {
             writer,
             sessions,
         } = self;
-        let mut chunk = vec![0; CHUNK];
-        let mut frame = Vec::with_capacity(8 + CHUNK);
+        let mut frame = frame_header(id, STATUS_KEEP, OPTION_DATA).to_vec();
+        let len_at = frame.len();
+        let data_at = len_at + 2;
+        frame.resize(data_at + CHUNK, 0);
         loop {
-            let data = tokio::select! {
-                read = far.read(&mut chunk) => match read {
+            let (head, data) = frame.split_at_mut(data_at);
+            let n = tokio::select! {
+                read = far.read(data) => match read {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => chunk.get(..n).unwrap_or_default(),
+                    Ok(n) => n,
                 },
                 _ = &mut ended => return,
             };
-            frame.clear();
-            frame.extend_from_slice(&frame_header(id, STATUS_KEEP, OPTION_DATA));
-            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            frame.extend_from_slice(data);
+            if let Some(len) = head.get_mut(len_at..) {
+                len.copy_from_slice(&(n as u16).to_be_bytes());
+            }
+            let frame = frame.get(..data_at + n).unwrap_or_default();
             let Some(mut connection) = turn(&writer, &mut ended).await else {
                 return;
             };
-            if send(&mut connection, &frame).await.is_err() {
+            if send(&mut connection, frame).await.is_err() {
                 break;
             }
         }
@@ -421,33 +426,30 @@ impl Pump {
             sessions,
         } = self;
         let [hi, lo] = id.to_be_bytes();
-        let mut payload = Vec::new();
+        let mut frame = Vec::new();
         loop {
-            let read_pkt = async {
+            let read_frame = async {
                 let to = VMESS.read(&mut far).await.ok()?;
                 let len = far.read_u16().await.ok()?;
-                payload.resize(usize::from(len), 0);
-                far.read_exact(&mut payload).await.ok()?;
-                Some((to, len))
+                let addr_len = VMESS.len(&to);
+                frame.clear();
+                frame.extend_from_slice(&udp_meta_len(addr_len, 0)?.to_be_bytes());
+                frame.extend_from_slice(&[hi, lo, STATUS_KEEP, OPTION_DATA, NETWORK_UDP]);
+                let addr_at = frame.len();
+                frame.resize(addr_at + addr_len, 0);
+                VMESS.write_into(&to, frame.get_mut(addr_at..)?).ok()?;
+                frame.extend_from_slice(&len.to_be_bytes());
+                let data_at = frame.len();
+                frame.resize(data_at + usize::from(len), 0);
+                far.read_exact(frame.get_mut(data_at..)?).await.ok()
             };
-            let Some((to, len)) = (tokio::select! {
-                pkt = read_pkt => pkt,
+            let read = tokio::select! {
+                read = read_frame => read,
                 _ = &mut ended => return,
-            }) else {
-                break;
             };
-            let mut addr = vec![0; VMESS.len(&to)];
-            if VMESS.write_into(&to, &mut addr).is_err() {
+            if read.is_none() {
                 break;
             }
-            let Some(meta) = udp_meta_len(addr.len(), 0) else {
-                break;
-            };
-            let mut frame = meta.to_be_bytes().to_vec();
-            frame.extend_from_slice(&[hi, lo, STATUS_KEEP, OPTION_DATA, NETWORK_UDP]);
-            frame.extend_from_slice(&addr);
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.extend_from_slice(&payload);
             let Some(mut connection) = turn(&writer, &mut ended).await else {
                 return;
             };

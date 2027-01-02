@@ -51,8 +51,7 @@ impl Tunnel {
     }
 
     pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<Arc<Self>> {
-        let capsules = config.network == MasqueNetwork::H2;
-        let (stream, datagrams): (BoxStream, _) = if capsules {
+        let (stream, datagrams): (BoxStream, _) = if config.network == MasqueNetwork::H2 {
             (super::h2::connect(config, cx).await?, None)
         } else {
             let client = Client::connect(config, cx).await?;
@@ -81,7 +80,6 @@ impl Tunnel {
             outgoing: wired.recv,
             incoming: wired.send.clone(),
             link: send,
-            capsules,
         };
         spawn_io(operation, &stop, tasks);
         let operation = Operation::Recv {
@@ -107,7 +105,6 @@ enum Operation {
         outgoing: StackRecv,
         incoming: StackSend,
         link: LinkSend,
-        capsules: bool,
     },
     Recv {
         incoming: ToStack,
@@ -134,22 +131,10 @@ async fn drive(task: Task) {
                 outgoing,
                 incoming,
                 mut link,
-                capsules: false,
             } => {
                 tokio::select! {
                     () = stop.cancelled() => {}
-                    _ = send::<false>(outgoing, &incoming, &mut link) => { stop.cancel(); }
-                }
-            }
-            Operation::Send {
-                outgoing,
-                incoming,
-                mut link,
-                capsules: true,
-            } => {
-                tokio::select! {
-                    () = stop.cancelled() => {}
-                    _ = send::<true>(outgoing, &incoming, &mut link) => { stop.cancel(); }
+                    _ = send(outgoing, &incoming, &mut link) => { stop.cancel(); }
                 }
             }
             Operation::Recv { incoming, link } => {
@@ -181,7 +166,7 @@ pub(super) fn finish_write(sending: ReusableBoxFuture<'static, Sent>, client: Ar
     tasks.spawn(drive(Task::Finish { sending, client }));
 }
 
-async fn send<const CAPSULES: bool>(
+async fn send(
     mut outgoing: StackRecv,
     incoming: &StackSend,
     link: &mut LinkSend,
@@ -197,7 +182,7 @@ async fn send<const CAPSULES: bool>(
                 incoming.offer(too_big);
             }
         }
-        if CAPSULES && outgoing.is_empty() {
+        if outgoing.is_empty() {
             link.flush().await?;
         }
     }

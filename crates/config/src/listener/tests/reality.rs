@@ -96,11 +96,15 @@ fn a_reality_block_mihomo_would_not_build_skips_its_listener() {
             json!({"private-key": KEY, "limit-fallback-upload": {"burst-bytes-per-sec": over}}),
             "limit-fallback-upload",
         ),
+        (
+            json!({"private-key": KEY, "dest": "a.test"}),
+            "invalid dest address",
+        ),
     ] {
         let message = skipped(vless(block.clone()));
         assert!(message.contains(reason), "{block}: {message}");
     }
-    let below = reality_of(vless(json!({"private-key": KEY,
+    let below = reality_of(vless(json!({"private-key": KEY, "dest": "a.test:443",
         "limit-fallback-upload": {"after-bytes": over - 1}})));
     assert_eq!(below.limit_fallback_upload.after_bytes, over - 1);
 }

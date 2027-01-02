@@ -40,15 +40,15 @@ const DOWNLOAD_CONCURRENCY: usize = 4;
 pub(super) type Gate = tokio::sync::OwnedMutexGuard<()>;
 
 pub(crate) struct Applied {
-    pub(super) section: MitmDef,
-    pub(super) modules: Vec<AppliedModule>,
-    pub(super) limits: Limits,
-    pub(super) trust: Arc<TrustStore>,
+    pub(crate) section: MitmDef,
+    pub(crate) modules: Vec<AppliedModule>,
+    pub(crate) limits: Limits,
+    pub(crate) trust: Arc<TrustStore>,
     /// The local resource files as the apply first read them; every compile of it reads these.
-    pub(super) pins: Arc<concord_mitm::Pins>,
-    pub(super) tasks: Tasks,
+    pub(crate) pins: Arc<concord_mitm::Pins>,
+    pub(crate) tasks: Tasks,
     /// The profile's `etag-support`.
-    pub(super) etag_support: bool,
+    pub(crate) etag_support: bool,
 }
 
 /// The files the modules in force carry in their own text, by name.

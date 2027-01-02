@@ -25,7 +25,7 @@ impl HostPin {
 pub(crate) enum Section {
     #[default]
     Off,
-    /// Under whatever CA is loaded, which the host's word on what it trusts does not bind.
+    /// Under whatever CA is loaded, if the host does not say it trusts another.
     Open,
     /// Under the CA of this fingerprint, if the host does not say it trusts another.
     Pinned(Arc<str>),
@@ -59,9 +59,15 @@ impl CaState {
     }
 }
 
-/// Whether what the host says it trusts, if it says anything, is this CA.
-fn host_accepts(host: Option<&str>, ca: &Ca) -> bool {
-    host.is_none_or(|host| host == ca.fingerprint())
+/// Whether `section` decrypts under this CA, and it is what the host says it trusts, if it says
+/// anything.
+fn allows(section: &Section, ca: &Ca, host: Option<&str>) -> bool {
+    let chosen = match section {
+        Section::Off => false,
+        Section::Open => true,
+        Section::Pinned(pin) => **pin == *ca.fingerprint(),
+    };
+    chosen && host.is_none_or(|host| host == ca.fingerprint())
 }
 
 /// A CA to sign with and the leave to start decrypting under it.
@@ -87,24 +93,19 @@ pub(crate) struct AuthorityState {
     /// The leave to start decrypting: a child of the CA's `retired`, cancelled as well
     /// once `section` and `host` no longer allow that CA.
     pub leave: CancellationToken,
-    /// The leave for what a pinned section chose: a child of `leave`, cancelled for good once
-    /// the host says it trusts another CA, whichever section is then in force.
-    pub pinned: CancellationToken,
 }
 
 impl AuthorityState {
-    /// The leaves of the publication that follows this one. What no longer holds is
+    /// The leave of the publication that follows this one. What no longer holds is
     /// cancelled here, a CA that left among it.
-    pub(crate) fn leaves(
+    pub(crate) fn next_leave(
         &self,
         ca: Option<&Arc<Ca>>,
         section: &Section,
         host: Option<&str>,
-    ) -> (CancellationToken, CancellationToken) {
+    ) -> CancellationToken {
         let kept = matches!((self.ca.ready(), ca), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
-        let allowed = ca
-            .as_ref()
-            .is_some_and(|ca| self.leave_for(section, ca, host).is_some());
+        let allowed = ca.is_some_and(|ca| allows(section, ca, host));
         let leave = if kept && allowed && !self.leave.is_cancelled() {
             self.leave.clone()
         } else {
@@ -117,41 +118,16 @@ impl AuthorityState {
             }
             next
         };
-        let pinned = if ca.is_some_and(|ca| !host_accepts(host, ca)) {
-            self.pinned.cancel();
-            let next = leave.child_token();
-            next.cancel();
-            next
-        } else if self.pinned.is_cancelled() {
-            leave.child_token()
-        } else {
-            self.pinned.clone()
-        };
         if let (Some(old), false) = (self.ca.ready(), kept) {
             old.retire();
         }
-        (leave, pinned)
+        leave
     }
 
     /// A section a reload replaced still binds the connections it chose.
     pub(crate) fn signer_for(&self, selected: &Section) -> Option<(&Arc<Ca>, &CancellationToken)> {
         let ca = self.ca.ready().filter(|_| !self.leave.is_cancelled())?;
-        Some((ca, self.leave_for(selected, ca, self.host.as_deref())?))
-    }
-
-    fn leave_for(
-        &self,
-        section: &Section,
-        ca: &Ca,
-        host: Option<&str>,
-    ) -> Option<&CancellationToken> {
-        match section {
-            Section::Off => None,
-            Section::Open => Some(&self.leave),
-            Section::Pinned(pin) => {
-                (**pin == *ca.fingerprint() && host_accepts(host, ca)).then_some(&self.pinned)
-            }
-        }
+        allows(selected, ca, self.host.as_deref()).then_some((ca, &self.leave))
     }
 }
 

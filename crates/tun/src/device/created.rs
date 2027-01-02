@@ -26,27 +26,48 @@ impl TunOptions {
 impl TunDevice {
     /// Creates the interface with every address of `options`, except further IPv4 addresses on
     /// Linux, which take netlink and are added by `TunRunner::start`. The builder takes the
-    /// first of each family and the rest are added once it exists, as sing-tun `611d83b7` sets
+    /// first of each family (not IPv6 on Linux), the rest follow, as sing-tun `611d83b7` sets
     /// each prefix (`tun_linux.go:181-194`, `tun_darwin.go:269`, `:305`, `tun_windows.go:91`,
     /// `:112`). On Linux an address already there is skipped (`tun_linux.go:185`, `:194`). A
     /// failure drops the device, and the interface with the addresses already added
     /// goes with it.
     pub fn create(options: &TunOptions) -> io::Result<Self> {
         #[cfg(linux_host)]
-        match Self::build(options, true) {
-            Ok(device) => return Ok(device),
-            Err(err) => {
-                tracing::warn!("tun offload unavailable, reading packets one by one: {err}")
-            }
+        {
+            Self::build_queued(options, true).or_else(|err| {
+                tracing::warn!("tun offload unavailable, reading packets one by one: {err}");
+                Self::build_queued(options, false)
+            })
         }
-        Self::build(options, false)
+        #[cfg(not(linux_host))]
+        {
+            Self::build(options, false, 1)
+        }
+    }
+
+    #[cfg(linux_host)]
+    fn build_queued(options: &TunOptions, offload: bool) -> io::Result<Self> {
+        let queues = concord_common::task::runtime_workers().unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        });
+        match Self::build(options, offload, queues) {
+            Err(err) if queues > 1 && err.raw_os_error() == Some(libc::EINVAL) => {
+                let device = Self::build(options, offload, 1)?;
+                tracing::warn!(
+                    "tun device {} was made without multi-queue and runs on one queue",
+                    device.name()
+                );
+                Ok(device)
+            }
+            built => built,
+        }
     }
 
     #[cfg_attr(
         not(linux_host),
-        allow(unused_variables, reason = "offload is Linux-only")
+        allow(unused_variables, reason = "offload and queues are Linux-only")
     )]
-    fn build(options: &TunOptions, offload: bool) -> io::Result<Self> {
+    fn build(options: &TunOptions, offload: bool, queues: usize) -> io::Result<Self> {
         let mtu = options.effective_mtu() as u16;
         #[cfg(not(windows))]
         let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
@@ -55,10 +76,6 @@ impl TunDevice {
         // does (`tun_windows.go:155-164`).
         #[cfg(windows)]
         let mut builder = tun_rs::DeviceBuilder::new().mtu_v4(mtu);
-        #[cfg(linux_host)]
-        let queues = concord_common::task::runtime_workers().unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-        });
         #[cfg(linux_host)]
         {
             builder = builder.offload(offload).multi_queue(queues > 1);
@@ -88,6 +105,7 @@ impl TunDevice {
         {
             builder = builder.ipv4(addr, first.prefix, None);
         }
+        #[cfg(not(linux_host))]
         if let Some(first) = options.inet6_address.first()
             && let std::net::IpAddr::V6(addr) = first.addr
         {
@@ -98,7 +116,8 @@ impl TunDevice {
             }
         }
         let device = builder.build_async()?;
-        for prefix in options.inet6_address.iter().skip(1) {
+        let set_by_builder = usize::from(cfg!(not(linux_host)));
+        for prefix in options.inet6_address.iter().skip(set_by_builder) {
             if let std::net::IpAddr::V6(addr) = prefix.addr {
                 match device.add_address_v6(addr, prefix.prefix) {
                     #[cfg(linux_host)]

@@ -3,8 +3,10 @@ use std::task::{Context, Poll, Waker, ready};
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod gate;
 #[cfg(any(windows, test))]
 mod guid;
 #[cfg(linux_host)]
@@ -15,6 +17,7 @@ pub(crate) use self::linux::add_ipv4_addresses;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     windows
 )))]
 mod other;
@@ -259,6 +262,8 @@ pub struct TunDevice {
     inner: DeviceIo,
     name: String,
     index: Option<u32>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    gate: Option<gate::Gate>,
     #[cfg(linux_host)]
     offload: linux::Offload,
 }
@@ -280,22 +285,15 @@ impl TunDevice {
     }
 
     fn wrap(inner: tun_rs::AsyncDevice) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-
-            let tuned = inner
-                .mtu()
-                .and_then(|mtu| concord_platform::utun_tune(inner.as_raw_fd(), usize::from(mtu)));
-            if let Err(err) = tuned {
-                tracing::warn!("utun pending-packet limit not set: {err}");
-            }
-        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let gate = apple::tune(&inner);
         let (name, index) = ownership::identity(&inner);
         TunDevice {
             inner: DeviceIo::Tokio(inner),
             name,
             index,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            gate,
             #[cfg(linux_host)]
             offload: linux::Offload::default(),
         }
@@ -367,5 +365,50 @@ mod tests {
         assert!(exists(), "the interface went with the device");
         drop(keeper);
         assert!(!exists(), "the interface outlived its keeper");
+    }
+
+    fn persistent(name: &str, flags: &[&str]) -> TunOptions {
+        let made = Command::new("ip")
+            .args(["tuntap", "add", "dev", name, "mode", "tun"])
+            .args(flags)
+            .status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "ip did not make {name}"
+        );
+        TunOptions {
+            device: Some(name.to_owned()),
+            ..TunOptions::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+    async fn a_persistent_device_made_without_multi_queue_runs_on_one_queue() {
+        let device = TunDevice::create(&persistent("concord-one", &[])).unwrap();
+        assert!(device.offload.vnet, "opened without offload");
+        assert_eq!(device.offload.queues, 1);
+        assert_eq!(device.into_queues().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+    async fn a_persistent_device_made_with_multi_queue_keeps_its_queues() {
+        let device = TunDevice::create(&persistent("concord-many", &["multi_queue"])).unwrap();
+        assert!(device.offload.vnet, "opened without offload");
+        assert_eq!(device.offload.queues, 2);
+        assert_eq!(device.into_queues().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+    async fn a_persistent_device_opens_again_with_the_addresses_it_kept() {
+        let options = TunOptions {
+            inet4_address: vec![crate::Prefix::parse("198.18.0.1/30").unwrap()],
+            inet6_address: vec![crate::Prefix::parse("fdfe:dcba:9876::1/126").unwrap()],
+            ..persistent("concord-again", &[])
+        };
+        drop(TunDevice::create(&options).unwrap());
+        TunDevice::create(&options).unwrap();
     }
 }

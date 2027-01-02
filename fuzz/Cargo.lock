@@ -1087,6 +1087,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "zerocopy 0.8.63",
 ]
 
 [[package]]

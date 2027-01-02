@@ -177,15 +177,10 @@ fn declared<A: std::str::FromStr>(text: &str, off: A) -> Option<A> {
 }
 
 fn relay_node(node: &DerpNode) -> RelayNode {
-    let cert_name = if node.cert_name.is_empty() {
-        &node.host_name
-    } else {
-        &node.cert_name
-    };
     RelayNode {
         name: node.name.clone(),
         host: node.host_name.clone(),
-        cert_name: cert_name.clone(),
+        cert_name: node.cert_name.clone(),
         v4: declared(&node.ipv4, Ipv4Addr::UNSPECIFIED),
         v6: declared(&node.ipv6, Ipv6Addr::UNSPECIFIED),
         stun_port: match node.stun_port {
@@ -197,6 +192,7 @@ fn relay_node(node: &DerpNode) -> RelayNode {
             0 => RELAY_PORT,
             port => port,
         },
+        insecure: node.insecure_for_tests,
     }
 }
 
@@ -470,7 +466,7 @@ mod tests {
             r#"{"HomeParams":{"RegionScore":{"1":0.5,"2":-1}},"Regions":{
             "0":{},"65536":{},"3":null,"2":{},
             "1":{"Nodes":[{"HostName":"a","IPv4":"none","IPv6":"2001:db8::1"},
-            {"HostName":"b","CertName":"c","STUNPort":-1,"DERPPort":8443}]}}}"#,
+            {"HostName":"b","CertName":"c","STUNPort":-1,"DERPPort":8443,"InsecureForTests":true}]}}}"#,
         )
         .unwrap();
         let relays = relay_map(&map);
@@ -479,12 +475,13 @@ mod tests {
         assert!((relays.regions[&2].score - 1.0).abs() < f64::EPSILON);
         let first = &relays.regions[&1].nodes[0];
         let off = Some(Ipv4Addr::UNSPECIFIED);
-        assert_eq!((first.cert_name.as_str(), first.v4), ("a", off));
+        assert_eq!((first.cert_name.as_str(), first.v4), ("", off));
         assert_eq!((first.stun_port, first.port), (Some(3478), 443));
         assert!(first.v6.is_some());
         let second = &relays.regions[&1].nodes[1];
         assert_eq!((second.cert_name.as_str(), second.stun_port), ("c", None));
         assert_eq!(second.port, 8443);
+        assert_eq!((first.insecure, second.insecure), (false, true));
     }
 
     #[test]

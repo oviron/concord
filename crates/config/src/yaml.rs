@@ -59,6 +59,17 @@ impl Templates {
 }
 
 impl ParsedDocument {
+    /// The top-level rules that are text, wherever they are held.
+    pub fn rule_lines(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        if let Some(lines) = &self.rules {
+            return Box::new(lines.iter());
+        }
+        match self.root.get("rules") {
+            Some(Value::Array(items)) => Box::new(items.iter().filter_map(Value::as_str)),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         for (key, value) in &self.root {

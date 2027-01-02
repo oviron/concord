@@ -166,18 +166,9 @@ impl Marks {
     }
 }
 
-fn rule_lines(document: &ParsedDocument) -> Box<dyn Iterator<Item = &str> + '_> {
-    if let Some(lines) = &document.rules {
-        return Box::new(lines.iter());
-    }
-    match document.root.get("rules") {
-        Some(Value::Array(items)) => Box::new(items.iter().filter_map(Value::as_str)),
-        _ => Box::new(std::iter::empty()),
-    }
-}
-
 pub(super) fn match_target(document: &ParsedDocument) -> Option<String> {
-    let line = rule_lines(document)
+    let line = document
+        .rule_lines()
         .filter(|line| is_match_rule(line))
         .last()?;
     line.split(',')

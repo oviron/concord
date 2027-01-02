@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::geo::{GEO_REPARSES, GeoUpdater};
-use super::rule_cache;
+use super::rule_cache::{self, Form};
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
 
@@ -119,6 +119,7 @@ pub(crate) struct RuleProviders {
     events: Arc<dyn EventSink>,
     route: Arc<RouteCounters>,
     etag_support: bool,
+    compiled_form: Form,
     network: Resets,
     /// First loads not tried yet.
     loading: AtomicUsize,
@@ -179,6 +180,7 @@ impl RuleProviders {
             events,
             route,
             etag_support: true,
+            compiled_form: Form::Packed,
             network: Resets::default(),
             loading: AtomicUsize::new(0),
         })
@@ -194,6 +196,14 @@ impl RuleProviders {
     pub fn with_geodata_mode(mut self, geodata_mode: bool) -> Self {
         let env = CompileEnv::new(self.env.geo.clone(), self.env.rule_sets.clone());
         self.env = Arc::new(env.with_geodata_mode(geodata_mode));
+        self
+    }
+
+    /// `ResourceProfile::reclaims_memory`, off unless the host sets it.
+    pub fn with_reclaimed_memory(mut self, reclaims_memory: bool) -> Self {
+        if reclaims_memory {
+            self.compiled_form = Form::Mapped;
+        }
         self
     }
 
@@ -288,16 +298,23 @@ impl RuleProviders {
         let format = provider.def.format;
         let read_limit = provider.resource.limit;
         let mrs_limit = provider.mrs_inflate_limit();
-        let (env, home) = (self.env.clone(), self.home.clone());
+        let (env, home, form) = (self.env.clone(), self.home.clone(), self.compiled_form);
         tokio::task::spawn_blocking(move || {
             source
                 .with_bytes(read_limit, |bytes| {
-                    let cached = compiled
-                        .as_deref()
-                        .and_then(|name| rule_cache::load(&home, name, format, bytes, mrs_limit));
-                    match cached {
-                        Some(parsed) => Ok(parsed),
-                        None => RuleSet::parse_provider(behavior, format, bytes, &env, mrs_limit),
+                    let compiled = compiled.as_deref();
+                    let cached = compiled.and_then(|name| {
+                        rule_cache::load(form, &home, name, format, bytes, mrs_limit)
+                    });
+                    if let Some(parsed) = cached {
+                        return Ok(parsed);
+                    }
+                    let parsed = RuleSet::parse_provider(behavior, format, bytes, &env, mrs_limit);
+                    match compiled {
+                        Some(name) => {
+                            parsed.map(|parsed| rule_cache::settle(form, &home, name, parsed))
+                        }
+                        None => parsed,
                     }
                 })
                 .map_err(RuleLoadError::from_io)?
@@ -312,10 +329,10 @@ impl RuleProviders {
         let replaced = std::mem::replace(&mut *lock(&provider.compiled), name.clone());
         let unused = replaced.filter(|old| !self.kept_files().any(|name| &name == old));
         let (home, set) = (self.home.clone(), provider.handle.load().clone());
-        let limit = provider.mrs_inflate_limit();
+        let (form, limit) = (self.compiled_form, provider.mrs_inflate_limit());
         tokio::task::spawn_blocking(move || {
             if let Some(name) = name {
-                rule_cache::store(&home, &name, &set, limit);
+                rule_cache::store(form, &home, &name, &set, limit);
             }
             if let Some(unused) = unused {
                 rule_cache::remove(&home, &unused);
@@ -324,7 +341,13 @@ impl RuleProviders {
     }
 
     fn compiled_name(&self, provider: &RuleProvider, digest: &[u8; 32]) -> Option<String> {
-        rule_cache::file_name(&provider.def, digest).filter(|name| !self.keep.contains(name))
+        let name = rule_cache::file_name(
+            self.compiled_form,
+            &provider.def,
+            digest,
+            provider.mrs_inflate_limit(),
+        );
+        name.filter(|name| !self.keep.contains(name))
     }
 
     fn kept_files(&self) -> impl Iterator<Item = String> {
@@ -336,8 +359,8 @@ impl RuleProviders {
 
     pub(super) fn prune_compiled(&self) -> tokio::task::JoinHandle<()> {
         let keep = self.kept_files().collect();
-        let home = self.home.clone();
-        tokio::task::spawn_blocking(move || rule_cache::prune(&home, &keep))
+        let (home, form) = (self.home.clone(), self.compiled_form);
+        tokio::task::spawn_blocking(move || rule_cache::prune(form, &home, &keep))
     }
 
     /// `Some` when the carried contents stay, true if they are due for an update.

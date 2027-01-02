@@ -25,7 +25,10 @@ pub(crate) struct TargetUrl {
 impl TargetUrl {
     /// A URL a rewrite or a script may send the request to instead.
     pub fn parse_http(raw: &str) -> Option<TargetUrl> {
-        let url = Url::parse(raw).ok()?;
+        TargetUrl::of(&Url::parse(raw).ok()?)
+    }
+
+    fn of(url: &Url) -> Option<TargetUrl> {
         let https = match url.scheme() {
             "http" => false,
             "https" => true,
@@ -48,8 +51,23 @@ impl TargetUrl {
             host,
             port: url.port_or_known_default().unwrap_or(default_port(https)),
             authority,
-            path_and_query: path_and_query(&url).to_string(),
+            path_and_query: path_and_query(url).to_string(),
         })
+    }
+
+    /// Where a client that asked for `url` goes for `location`, which may be relative.
+    pub fn of_redirect(url: &str, location: &str) -> Option<TargetUrl> {
+        TargetUrl::of(&Url::parse(url).ok()?.join(location).ok()?)
+    }
+
+    /// Whether it is on the host `from` names, the dot of a fully qualified name aside.
+    pub fn keeps_host_of(&self, from: &TargetUrl) -> bool {
+        let names = |host: &str| {
+            let name = self.host.trim_end_matches('.');
+            host.trim_end_matches('.').eq_ignore_ascii_case(name)
+        };
+        // A client may write its host in a form only a parse brings to the one compared here.
+        names(&from.host) || TargetUrl::parse_http(&from.raw).is_some_and(|from| names(&from.host))
     }
 
     /// From the authority and path as a client sent them, kept byte for byte.

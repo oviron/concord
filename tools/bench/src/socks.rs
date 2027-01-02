@@ -1,5 +1,5 @@
-//! How the load reaches the core: a SOCKS5 mixed port, or plain sockets that the
-//! routing table sends into the core's TUN device.
+//! How the load reaches the core: its mixed port, by SOCKS5 or as an HTTP proxy, or plain
+//! sockets that the routing table sends into the core's TUN device.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -10,6 +10,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 #[derive(Clone, Copy, Debug)]
 pub enum Entry {
     Socks(SocketAddr),
+    Http(SocketAddr),
     Tun,
 }
 
@@ -20,7 +21,20 @@ pub async fn connect(entry: Entry, target: SocketAddr) -> io::Result<TcpStream> 
             handshake(&mut stream, 1, target).await?;
             Ok(stream)
         }
+        Entry::Http(proxy) => {
+            let mut stream = dial(proxy).await?;
+            tunnel(&mut stream, target).await?;
+            Ok(stream)
+        }
         Entry::Tun => dial(target).await,
+    }
+}
+
+/// A connection to the HTTP proxy itself, for requests it forwards.
+pub async fn http_proxy(entry: Entry) -> io::Result<TcpStream> {
+    match entry {
+        Entry::Http(proxy) => dial(proxy).await,
+        Entry::Socks(_) | Entry::Tun => Err(io::Error::other("the entry is not an HTTP proxy")),
     }
 }
 
@@ -69,6 +83,35 @@ async fn dial(address: SocketAddr) -> io::Result<TcpStream> {
 pub fn abort(stream: TcpStream) {
     let _ = socket2::SockRef::from(&stream).set_linger(Some(std::time::Duration::ZERO));
     drop(stream);
+}
+
+/// `CONNECT`. The reply is peeked, so what the target sends right behind it stays in the socket.
+async fn tunnel(stream: &mut TcpStream, target: SocketAddr) -> io::Result<()> {
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while head.len() < 8 * buf.len() {
+        let n = stream.peek(&mut buf).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let seen = head.len();
+        head.extend_from_slice(&buf[..n]);
+        let end = head.windows(4).position(|w| w == b"\r\n\r\n");
+        let taken = end.map_or(n, |at| at + 4 - seen);
+        stream.read_exact(&mut buf[..taken]).await?;
+        if end.is_some() {
+            let status = head.get(9..12).unwrap_or_default();
+            return if status == b"200" {
+                Ok(())
+            } else {
+                let status = String::from_utf8_lossy(status);
+                Err(io::Error::other(format!("http connect status {status}")))
+            };
+        }
+    }
+    Err(io::Error::other("http connect reply too long"))
 }
 
 async fn handshake(
@@ -159,6 +202,7 @@ impl Udp {
                     _control: Some(control),
                 })
             }
+            Entry::Http(_) => Err(io::Error::other("an HTTP proxy carries no UDP")),
             Entry::Tun => {
                 let socket = bind(local).await?;
                 socket.connect(target).await?;
@@ -205,4 +249,43 @@ async fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
     let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(8 << 20);
     let _ = socket2::SockRef::from(&socket).set_send_buffer_size(8 << 20);
     Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn answer(parts: &'static [&'static [u8]]) -> io::Result<TcpStream> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = listener.local_addr()?;
+        let target = "127.0.0.1:81".parse().unwrap();
+        let serve = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0u8; 53];
+            stream.read_exact(&mut request).await?;
+            assert_eq!(
+                request.as_slice(),
+                b"CONNECT 127.0.0.1:81 HTTP/1.1\r\nHost: 127.0.0.1:81\r\n\r\n"
+            );
+            for part in parts {
+                stream.write_all(part).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let (served, connected) = tokio::join!(serve, connect(Entry::Http(proxy), target));
+        served?;
+        connected
+    }
+
+    #[tokio::test]
+    async fn a_connect_reply_leaves_the_targets_first_bytes_to_the_caller() {
+        let reply: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nA: b\r\n\r", b"\nfirst"];
+        let mut stream = answer(reply).await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"first");
+        let refused = answer(&[b"HTTP/1.1 502 Bad Gateway\r\n\r\n"]).await;
+        assert!(refused.unwrap_err().to_string().contains("502"));
+    }
 }

@@ -348,16 +348,16 @@ fn sweep_name(range: RuleRange) -> String {
 }
 
 /// Undoes what it added; [`RouteUndo`] says which of its routes.
-pub struct RouteSession<B: RouteBackend> {
-    backend: B,
+pub struct RouteSession {
+    backend: Box<dyn RouteBackend>,
     plan: Plan,
     /// The steps that went in.
     held: BTreeSet<usize>,
     deletions: Option<BoxStream<'static, ()>>,
 }
 
-impl<B: RouteBackend> RouteSession<B> {
-    pub fn new(backend: B, plan: Plan) -> Self {
+impl RouteSession {
+    pub fn new(backend: Box<dyn RouteBackend>, plan: Plan) -> Self {
         RouteSession {
             backend,
             plan,
@@ -442,7 +442,7 @@ impl<B: RouteBackend> RouteSession<B> {
                     _ => true,
                 };
             if undone {
-                delete(&mut self.backend, step, failures).await;
+                delete(&mut *self.backend, step, failures).await;
                 if let (Step::Dns { .. }, Some(owner)) = (step, owner) {
                     owner.dns_published(&[]);
                 }
@@ -459,7 +459,7 @@ impl<B: RouteBackend> RouteSession<B> {
             RuleClearing::Each => {
                 for step in &self.plan.steps {
                     if matches!(step, Step::Rule(_)) {
-                        delete(&mut self.backend, step, &mut failures).await;
+                        delete(&mut *self.backend, step, &mut failures).await;
                     }
                 }
                 0
@@ -485,7 +485,7 @@ impl<B: RouteBackend> RouteSession<B> {
                         && let RulePriority::Fixed(priority) = rule.priority
                         && !range.holds(priority)
                     {
-                        delete(&mut self.backend, step, &mut failures).await;
+                        delete(&mut *self.backend, step, &mut failures).await;
                     }
                 }
                 removed
@@ -505,7 +505,7 @@ impl<B: RouteBackend> RouteSession<B> {
     }
 }
 
-async fn delete<B: RouteBackend>(backend: &mut B, step: &Step, failures: &mut Vec<RouteError>) {
+async fn delete(backend: &mut dyn RouteBackend, step: &Step, failures: &mut Vec<RouteError>) {
     if let Err(source) = backend.apply(Op::Delete, step).await {
         failures.push(RouteError {
             step: step.describe(),
@@ -567,7 +567,7 @@ mod tests {
         }
     }
 
-    fn desktop(route_undo: RouteUndo) -> Plan {
+    fn desktop() -> Plan {
         Plan {
             steps: vec![
                 route("10.0.0.0/8"),
@@ -575,7 +575,7 @@ mod tests {
                 route("30.0.0.0/8"),
                 dns(),
             ],
-            route_undo,
+            route_undo: RouteUndo::WithDevice,
             ..Plan::default()
         }
     }
@@ -613,27 +613,15 @@ mod tests {
             }
         }
 
-        let mut session = RouteSession::new(ApplyOnly, linux_like());
+        let mut session = RouteSession::new(Box::new(ApplyOnly), linux_like());
         let err = session.install(None).await.unwrap_err();
         assert_eq!(err.source.kind(), io::ErrorKind::Unsupported);
     }
 
     #[tokio::test]
-    async fn macos_undoes_only_the_routes_that_went_in() {
-        let recorder = Recorder {
-            fail_add_at: Some(1),
-            ..Recorder::default()
-        };
-        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
-        assert!(session.install(None).await.is_err());
-        assert!(session.teardown(None).await.is_empty());
-        assert_eq!(deletes(&recorder), ["route 10.0.0.0/8"]);
-    }
-
-    #[tokio::test]
-    async fn windows_leaves_its_routes_to_the_adapter() {
+    async fn a_desktop_leaves_its_routes_to_the_device() {
         let recorder = Recorder::default();
-        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::WithDevice));
+        let mut session = RouteSession::new(Box::new(recorder.clone()), desktop());
         session.install(None).await.unwrap();
         assert!(session.teardown(None).await.is_empty());
         assert_eq!(deletes(&recorder), ["dns on tun0"]);
@@ -651,7 +639,7 @@ mod tests {
             index: 9,
         };
         let undo = |os| plan(os, &options, &iface).unwrap().route_undo;
-        assert_eq!(undo(Os::Mac), RouteUndo::Installed);
+        assert_eq!(undo(Os::Mac), RouteUndo::WithDevice);
         assert_eq!(undo(Os::Windows), RouteUndo::WithDevice);
         assert_eq!(undo(Os::Linux), RouteUndo::Installed);
     }
@@ -663,7 +651,7 @@ mod tests {
             priority: 9003,
             refuse: false,
         });
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         let notes = session.install(None).await.unwrap();
         assert_eq!(notes, ["note", "removed 1 stale policy rules"]);
         let log: Vec<_> = lock(&recorder.log)
@@ -689,7 +677,7 @@ mod tests {
             fail_add_at: Some(1),
             ..Recorder::default()
         };
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "route 20.0.0.0/8");
         assert!(session.teardown(None).await.is_empty());
@@ -699,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn rules_are_swept_once_and_only_with_a_sweep() {
         let recorder = Recorder::default();
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         session.install(None).await.unwrap();
         lock(&recorder.log).clear();
         session.teardown(None).await;
@@ -714,7 +702,7 @@ mod tests {
         );
 
         let recorder = Recorder::default();
-        let mut session = RouteSession::new(recorder.clone(), unswept());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), unswept());
         session.install(None).await.unwrap();
         session.teardown(None).await;
         assert_eq!(
@@ -734,7 +722,7 @@ mod tests {
             fail_delete_of: Some(0),
             ..Recorder::default()
         };
-        let mut session = RouteSession::new(recorder.clone(), unswept());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), unswept());
         let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rule 9000 V4 Table(2022)");
         assert!(adds(&recorder).is_empty());
@@ -753,7 +741,7 @@ mod tests {
                 refuse: false,
             },
         ]);
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(err.source.raw_os_error(), Some(1));
@@ -771,7 +759,7 @@ mod tests {
             unlisted: true,
             ..Recorder::default()
         };
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         let err = session.install(None).await.unwrap_err();
         assert_eq!(err.step, "rules 9000-9010");
         assert_eq!(adds(&recorder), ["route 10.0.0.0/8", "route 20.0.0.0/8"]);
@@ -847,7 +835,7 @@ mod tests {
         let mut plan = plan_of(&["10.0.0.0/8"]);
         plan.steps.push(dns());
         plan.steps.push(route("20.0.0.0/8"));
-        let mut session = RouteSession::new(recorder.clone(), plan);
+        let mut session = RouteSession::new(Box::new(recorder.clone()), plan);
         let notes = session.install(None).await.unwrap();
         assert!(notes.iter().any(|note| note.starts_with("dns on tun0")));
         assert_eq!(adds(&recorder).len(), 3);
@@ -863,7 +851,7 @@ mod tests {
             priority: 9005,
             refuse: false,
         });
-        let mut session = RouteSession::new(recorder.clone(), linux_like());
+        let mut session = RouteSession::new(Box::new(recorder.clone()), linux_like());
         session.install(None).await.unwrap();
         lock(&recorder.rules).push(FakeRule {
             priority: 9006,

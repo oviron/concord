@@ -23,15 +23,8 @@ T2 is not: a node that asks for it is unavailable, and anything else is ignored 
 networks and ss plugins are the `T2_*` lists in `crates/config/src/proxy/parse.rs`. Not everything mihomo has is in
 scope. When a request and the tiering disagree, report the conflict instead of choosing.
 
-What happens to a profile Concord cannot take as written is decided by `docs/compatibility.md` (How Unsupported Input
-Is Handled), one rule with a list of exceptions; this is its outline. Input mihomo does not load rejects the profile.
-A node that cannot work because it is written wrong, uses something Concord does not implement or has a type nobody
-knows is unavailable: it stays in its groups under its own type, and everything sent through it fails with the reason.
-Never remove such a node, replace it with another or send its traffic direct. Outside nodes, what Concord does not
-implement is ignored and reported, never silently when its loss would change where traffic goes. A new exception
-goes into that list with its reason. A rejected profile answers `rejected`, with `fellBack` when the built-in empty
-config, which refuses every connection but the core's own, took its place; the working `config.yaml` stays as it was
-either way.
+What happens to a profile Concord cannot take as written is in `docs/compatibility.md` (How Unsupported Input Is
+Handled).
 
 A profile's `listeners`, `tunnels`, `ss-config`, `vmess-config` and `tuic-server` open with the global ports on
 `engine.start` and close on `engine.stop`; `external-controller-tls`, `-unix`, `-pipe` and the like are never opened. The exception is `external-controller`: `concord-controller` serves the Clash API at the

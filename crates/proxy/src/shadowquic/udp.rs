@@ -10,6 +10,7 @@ use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
+use indexmap::IndexMap;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
@@ -29,8 +30,9 @@ type WeakInbox = mpsc::WeakSender<Packet>;
 #[derive(Default)]
 struct RecvSlots {
     introduced: HashMap<u16, (Inbox, Address)>,
-    /// Packets of ids not introduced, oldest first.
-    pending: VecDeque<(u16, Vec<u8>)>,
+    /// Packets of ids not introduced, the id that has waited longest first.
+    pending: IndexMap<u16, VecDeque<Vec<u8>>>,
+    held: usize,
     closed: bool,
 }
 
@@ -80,14 +82,12 @@ impl Shared {
                 return;
             }
             recv.introduced.insert(id, (inbox.clone(), addr.clone()));
-            let (pending, rest) = std::mem::take(&mut recv.pending)
-                .into_iter()
-                .partition::<VecDeque<_>, _>(|(of, _)| *of == id);
-            recv.pending = rest;
+            let pending = recv.pending.shift_remove(&id).unwrap_or_default();
+            recv.held -= pending.len();
             pending
         };
         self.introduced.notify_waiters();
-        for (_, packet) in pending {
+        for packet in pending {
             let _ = inbox.try_send((addr.clone(), packet));
         }
     }
@@ -111,15 +111,25 @@ impl Shared {
             let _ = inbox.try_send((addr.clone(), payload.to_vec()));
             return;
         }
-        let of_id = recv.pending.iter().filter(|(of, _)| *of == id).count();
+        let of_id = recv.pending.get(&id).map_or(0, VecDeque::len);
         if recv.closed || of_id == MAX_PENDING_PER_ID {
             return;
         }
         // A packet that comes after its association ended waits for good, so the oldest gives way.
-        if recv.pending.len() == MAX_PENDING {
-            recv.pending.pop_front();
+        if recv.held == MAX_PENDING
+            && let Some(mut oldest) = recv.pending.first_entry()
+        {
+            oldest.get_mut().pop_front();
+            if oldest.get().is_empty() {
+                oldest.shift_remove();
+            }
+            recv.held -= 1;
         }
-        recv.pending.push_back((id, payload.to_vec()));
+        recv.pending
+            .entry(id)
+            .or_default()
+            .push_back(payload.to_vec());
+        recv.held += 1;
     }
 
     /// The packets of a unidirectional stream belong to an id the server may
@@ -155,6 +165,7 @@ impl DatagramHub for Shared {
         recv.closed = true;
         recv.introduced.clear();
         recv.pending.clear();
+        recv.held = 0;
         drop(recv);
         self.introduced.notify_waiters();
     }
@@ -399,7 +410,10 @@ mod tests {
     use super::*;
 
     fn held(shared: &Shared) -> usize {
-        lock(&shared.recv).pending.len()
+        let recv = lock(&shared.recv);
+        let pending = recv.pending.values().map(VecDeque::len).sum();
+        assert_eq!(recv.held, pending);
+        pending
     }
 
     #[test]
@@ -428,8 +442,7 @@ mod tests {
         for _ in 0..MAX_PENDING {
             shared.deliver(1, b"late");
         }
-        let of_one = |(id, _): &&(u16, Vec<u8>)| *id == 1;
-        let kept = lock(&shared.recv).pending.iter().filter(of_one).count();
+        let kept = lock(&shared.recv).pending[&1].len();
         assert_eq!((kept, held(&shared)), (MAX_PENDING_PER_ID, MAX_PENDING));
 
         shared.close_all();

@@ -37,6 +37,8 @@ pub(crate) enum Op {
     Domain(u32),
     Ip(u32),
     Url(u32),
+    /// The rules of modules end ahead of this one. Only there when one of them matches names.
+    ModulesEnd(u32),
 }
 
 /// One compiled rule list: the main list, a sub-rule list, or a classical rule set.
@@ -119,6 +121,7 @@ impl Prog {
                         }
                     }
                 }
+                Op::ModulesEnd(_) => {}
             }
         }
         ev.unknown = unknown;

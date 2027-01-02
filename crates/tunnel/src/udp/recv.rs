@@ -49,7 +49,7 @@ pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
     inner.nat.end_session(&session);
 }
 
-type Backlog = Vec<(PacketBuf, Address)>;
+type Backlog = Vec<(Box<[u8]>, Address)>;
 
 type Waiting = Option<(Address, Ticket)>;
 
@@ -90,7 +90,9 @@ fn take_one(
         };
         match (polled, payload) {
             (Poll::Ready(result), _) => open = delivered(session, result),
-            (Poll::Pending, UdpPayload::Owned(packet)) => backlog.push((packet, to.clone())),
+            (Poll::Pending, UdpPayload::Owned(packet)) => {
+                backlog.push((packet.as_slice().into(), to.clone()));
+            }
             (Poll::Pending, _) => return Err(from),
         }
         *waiting = None;
@@ -144,9 +146,7 @@ pub(super) fn take_batch(
                     continue;
                 }
             }
-            let mut packet = PacketBuf::take();
-            packet.extend_from_slice(payload);
-            backlog.push((packet, from));
+            backlog.push((payload.into(), from));
         }
         Poll::Ready(Some(backlog))
     })
@@ -193,11 +193,11 @@ fn answer_from(session: &Session, answered: &mut Answered, now: u32, from: &Addr
 pub(super) async fn write_back(
     session: &Session,
     cancel: &CancellationToken,
-    packet: &PacketBuf,
+    packet: &[u8],
     from: &Address,
 ) -> bool {
     let reply = session.reply.load();
-    let write = async { delivered(session, reply.write_back(packet.as_slice(), from).await) };
+    let write = async { delivered(session, reply.write_back(packet, from).await) };
     until_cancelled(cancel, write).await == Some(true)
 }
 

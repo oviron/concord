@@ -160,6 +160,7 @@ fn url_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
             replacement.to_string()
         },
         action,
+        same_host: false,
     }))))
 }
 
@@ -236,6 +237,7 @@ fn body_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
         pattern: pattern.to_string(),
         conditions: HeadConditionsDef::default(),
         action,
+        any_size: false,
     }))))
 }
 

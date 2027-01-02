@@ -2,15 +2,15 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+pub(super) use concord_common::dns_relay::DNS_TIMEOUT;
 use concord_common::mesh::ask_completed;
 use concord_common::sync::{AtomicU64, lock};
 use concord_common::{LookupIps, Tasks};
 use concord_platform::Platform;
 use concord_proxy::stack::dns;
 use concord_proxy::stack::{DirectRx, RxReturn, Stack, StackConfig, StackDriver, TAILSCALE_MTU};
-use concord_tailscale::Digest;
+use concord_tailscale::{Certificate, Digest};
 use hickory_proto::rr::RecordType;
 use tokio::sync::watch;
 
@@ -19,10 +19,6 @@ use super::launch::{Attempt, AttemptExit, NodeSlot};
 use super::probe::Probes;
 use super::slot::{ExitReason, GenerationEnv, SlotEvent, TailnetSlot, TunnelUpdate};
 use super::tailnet::{Sink, Wanted, listen_peerapi};
-
-/// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
-/// lookup of a control or relay host.
-pub(super) const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The node's last wish for its stack, which `supervise` carries out; a node that ends says so
 /// through `AttemptExit` or `SlotEvent::Fail` alone.
@@ -121,6 +117,11 @@ impl Sink for Bridge {
         self.publish_target_from(|_| true, wanted);
     }
 
+    fn certificate(&self, certificate: Certificate) {
+        let generation = self.attempt.generation;
+        self.slot.set_certificate(generation, certificate);
+    }
+
     fn ended(&self, reason: String) {
         let _ = self.slot.apply(SlotEvent::Fail {
             generation: self.attempt.generation,
@@ -144,6 +145,8 @@ pub(crate) struct Tunnel {
     stack_id: u64,
     addrs: Vec<IpAddr>,
     driver: StackDriver,
+    /// The node's, for what the tunnel's connections need done.
+    pub(crate) tasks: Tasks,
 }
 
 pub(super) struct Start {
@@ -177,6 +180,7 @@ impl Tunnel {
             stack_id,
             addrs,
             driver: wired.driver,
+            tasks: tasks.clone(),
         });
         tunnel.carry_node(tasks);
         (tunnel, wired.rx_return)
@@ -294,6 +298,7 @@ impl Drop for Tunnel {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use concord_common::mesh::MeshLogin;
     use concord_proxy::stack::DirectTx;

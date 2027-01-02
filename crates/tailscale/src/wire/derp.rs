@@ -47,4 +47,5 @@ pub(crate) struct DerpNode {
     pub(crate) stun_only: bool,
     #[serde(rename = "DERPPort")]
     pub(crate) derp_port: u16,
+    pub(crate) insecure_for_tests: bool,
 }

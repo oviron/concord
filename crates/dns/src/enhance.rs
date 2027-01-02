@@ -15,10 +15,10 @@ use crate::dialer::{Cx, passing, through};
 use crate::engine::Resolver;
 use crate::fakeip::FakeIpPool;
 use crate::hosts::{HostLookup, Hosted};
-use crate::lru::LruCache;
 use crate::matchers::Skipper;
 use crate::msg;
 use crate::resolver::Asked;
+use concord_common::lru::LruCache;
 use std::sync::Arc;
 
 const MAPPING_SIZE: usize = 4096;

@@ -4,7 +4,8 @@ use tokio::task::coop::consume_budget;
 use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
-use crate::intercept::{ConnInterceptor, SERVER_NAME_WAIT};
+use crate::intercept::{ConnInterceptor, ModuleName, SERVER_NAME_WAIT};
+use crate::opening;
 use crate::sniff::opens_quic;
 use crate::tcp::DIAL_TIMEOUT;
 
@@ -360,16 +361,21 @@ fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, O
         );
         return None;
     }
-    if let Err(err) = pre_handle(&mut state.clone(), &runtime.dns) {
+    let mut known = state.clone();
+    if let Err(err) = pre_handle(&mut known, &runtime.dns) {
         tracing::debug!("[Metadata PreHandle] error: {err}");
         return None;
     }
+    if runtime.wants_module_name(&known) {
+        state.module_name = ModuleName::Wanted;
+    }
 
-    let plan = runtime
-        .sniffer
-        .enabled()
-        .then(|| runtime.sniffer.plan_udp(&state.sniff_target()))
-        .flatten();
+    let plan = runtime.sniffer.plan_udp(&state.sniff_target());
+    match &plan {
+        None => state.module_name = ModuleName::Unread,
+        Some(plan) if plan.is_for_modules_alone() => state.module_name = ModuleName::Missing,
+        Some(_) => {}
+    }
     Some((state, plan))
 }
 
@@ -395,11 +401,14 @@ fn start_flow(
     payload: UdpPayload<'_>,
     reply: Arc<dyn UdpReply>,
 ) {
-    let Some((state, plan)) = prepare_flow_state(&runtime, meta) else {
+    let Some((mut state, plan)) = prepare_flow_state(&runtime, meta) else {
         return;
     };
     let idle = idle_for(id.dst.port(), payload.as_slice());
     let quic = opens_quic(payload.as_slice());
+    if runtime.program.reads_protocol(concord_common::Network::Udp) {
+        state.protocol = Some(opening::of_datagram(payload.as_slice(), quic));
+    }
     let slot = inner
         .nat
         .get_or_create_flow(id.clone(), move || build_flow(inner, plan, idle));
@@ -469,10 +478,14 @@ async fn drops_quic(interceptor: &dyn ConnInterceptor, init: &FlowInit) -> bool 
     if !init.quic || !interceptor.reads_quic_name(&known) {
         return false;
     }
-    let Some(sniffed) = server_name(&init.flow).await else {
-        return false;
-    };
-    known.name.sniff(sniffed.host());
+    match &init.state.module_name {
+        ModuleName::Read(host) => known.name.sniff(host),
+        ModuleName::Missing => return false,
+        ModuleName::Unread | ModuleName::Wanted => match server_name(&init.flow).await {
+            Some(sniffed) => known.name.sniff(sniffed.host()),
+            None => return false,
+        },
+    }
     interceptor.drop_quic(&known)
 }
 

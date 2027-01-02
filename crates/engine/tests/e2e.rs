@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, CoreOptions, EventSink, ResourcePhase, ResourceUpdate};
+use concord_common::{CoreEvent, CoreOptions, EventSink, Network, ResourcePhase, ResourceUpdate};
 use concord_engine::{
     Engine, EngineConfig, Failure, GeneralPatch, ProviderHolds, ProxyView, SetupRequest,
     UpdateRequest, VehicleType,
@@ -1506,6 +1506,79 @@ async fn a_pass_in_a_group_moves_on_to_the_next_rule() {
         Some("up"),
         "the group passed, so the second rule's node carries it"
     );
+    rig.engine.shutdown().await;
+}
+
+async fn first_hop(rig: &Rig, target: SocketAddr) -> String {
+    let found = rig.engine.match_route(target.into(), Network::Tcp).await;
+    found.unwrap().chains[0].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_rule_in_the_main_list_refuses_the_connection() {
+    let (echo, accepted) = refuse_all::counted_echo().await;
+    let rig = Rig::new();
+    rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
+    round_trip(&mut stream).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    rig.apply("rules:\n  - MATCH,PASS-RULE\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
+    assert!(refused(rig.mixed, echo).await, "a connection got through");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the core dialed the target"
+    );
+    assert_eq!(first_hop(&rig, echo).await, "REJECT");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_rule_in_a_sub_rule_moves_on_to_its_next_rule() {
+    let echo = tcp_echo().await;
+    let rig = Rig::new();
+    rig.apply(
+        "rules:\n  - SUB-RULE,(NETWORK,TCP),inner\n  - MATCH,REJECT\n\
+         sub-rules:\n  inner:\n    - MATCH,PASS-RULE\n    - MATCH,DIRECT\n",
+    )
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
+    round_trip(&mut stream).await;
+    assert_eq!(first_hop(&rig, echo).await, "DIRECT");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_switched_from_pass_to_pass_rule_refuses_new_connections() {
+    let (echo, accepted) = refuse_all::counted_echo().await;
+    let rig = Rig::new();
+    rig.apply(
+        "proxy-groups:\n  - {name: G, type: select, proxies: [PASS, PASS-RULE]}\n\
+         rules:\n  - MATCH,G\n  - MATCH,DIRECT\n",
+    )
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(rig.selected("G").as_deref(), Some("PASS"));
+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
+    round_trip(&mut stream).await;
+    assert_eq!(first_hop(&rig, echo).await, "DIRECT");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    assert!(rig.engine.select("G", "PASS-RULE").await.unwrap().changed);
+    assert!(refused(rig.mixed, echo).await, "a connection got through");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the core dialed the target"
+    );
+    assert_eq!(first_hop(&rig, echo).await, "REJECT");
     rig.engine.shutdown().await;
 }
 

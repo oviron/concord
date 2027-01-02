@@ -470,7 +470,8 @@ mod tests {
         assert_eq!(endpoint["peers"][0]["address"], "192.0.2.1");
         assert_eq!(endpoint["peers"][0]["port"], 1234);
 
-        let without_node = |spec: &Spec| cases::is_mitm(*spec) || spec.name == "direct";
+        let without_node =
+            |spec: &Spec| cases::is_mitm(*spec) || ["direct", "direct-http"].contains(&spec.name);
         let told = |name: &str| {
             expected.iter().any(|(case, _)| *case == name)
                 || ["trojan-shadowtls", "wireguard"].contains(&name)

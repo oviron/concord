@@ -1,6 +1,7 @@
 use base64::Engine;
 use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use concord_common::addr::split_inner_host_port;
 
 use super::super::{RealityLimit, RealityServer};
 use super::{R, skip};
@@ -92,6 +93,9 @@ fn checked(
                 "reality: limit-fallback-{name} takes values below 2^63"
             ));
         }
+    }
+    if split_inner_host_port(&dest).is_none() {
+        return skip(format!("reality: invalid dest address {dest:?}"));
     }
     Ok(RealityServer {
         dest,

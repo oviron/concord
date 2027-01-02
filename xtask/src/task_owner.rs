@@ -81,6 +81,7 @@ const BAD_RENAMES: &str = "std core tokio spawn spawn_local Handle JoinSet Tokio
 /// Local declarative macros that spawn nothing, by the file or `/`-ended directory (under `crates/`) that uses them.
 /// Nothing inside one is looked at, so a task added there goes unreported.
 const FILE_ALLOW_MACROS: &str = "\
+common/src/flow_protocol.rs:macro_rules protocols
 common/src/rule_kind.rs:macro_rules rule_kinds
 common/src/stream.rs:macro_rules
 common/src/task.rs:pin_project_lite::pin_project pin_project
@@ -88,6 +89,7 @@ config/src/report/cause.rs:macro_rules causes
 ipc/src/frame.rs:macro_rules delegate
 proto/src/:macro_rules dto with_methods crate::with_methods
 rpc/src/dispatch.rs:macro_rules
+tailscale/src/control/cert/acme.rs:macro_rules step
 tailscale/src/wire/keys.rs:macro_rules public_keys
 tun/src/device/queued.rs:macro_rules queued_device
 tun/src/device/android.rs:queued_device

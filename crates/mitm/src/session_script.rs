@@ -158,7 +158,7 @@ impl Session {
         invocation.connection = target
             .cap
             .connection()
-            .or_else(|| self.opened_for(&target.url.host, target.url.port));
+            .or_else(|| self.opened_for(target.url.https, &target.url.host, target.url.port));
         invocation.exchange = target.cap.exchange();
         invocation
     }
@@ -173,10 +173,6 @@ impl Session {
             return Verdict::Send;
         }
         let address = out.url.raw.clone();
-        if let Err(why) = self.core.check_script_pressure(script.kind) {
-            self.left_undone(&target.cap, PHASE_REQUEST, why, &script.label(), &address);
-            return Verdict::Send;
-        }
         let read = if script.requires_body && !out.streamed {
             let record = (&target.cap, PHASE_REQUEST);
             let (headers, body) = (&mut out.headers, &mut out.body);
@@ -249,10 +245,6 @@ impl Session {
         script: &Arc<Script>,
     ) -> Result<(), ReplyError> {
         let address = &sent.url.raw;
-        if let Err(why) = self.core.check_script_pressure(script.kind) {
-            self.left_undone(&target.cap, PHASE_RESPONSE, why, &script.label(), address);
-            return Ok(());
-        }
         let read = if script.requires_body {
             let record = (&target.cap, PHASE_RESPONSE);
             let read = self.buffer_for_script(script, address, record, &mut head.headers, body);
@@ -320,9 +312,10 @@ impl Session {
             return None;
         }
         let limit = script.body_limit(&self.core.config.limits);
-        let most = u64::try_from(limit).unwrap_or(0);
         match &mut body.state {
             BodyState::Open(source) => {
+                let limit = self.core.shared.room.body_limit(limit);
+                let most = u64::try_from(limit).unwrap_or(0);
                 let length = source.length;
                 let Some(coding) = Coding::for_body(headers, length, most) else {
                     skip(Shortage::Size);
@@ -342,7 +335,7 @@ impl Session {
                     Err(err) => body.set_stream(failing(err), None),
                 }
             }
-            BodyState::Whole(whole) if whole.content.bytes().len() as u64 > most => {
+            BodyState::Whole(whole) if whole.content.bytes().len() as i64 > limit => {
                 skip(Shortage::Size);
                 return None;
             }
@@ -412,6 +405,14 @@ fn apply_request_script_result(
     let mut changed = replacement.is_some() || head.is_some();
     if !result.url.is_empty() {
         match TargetUrl::parse_http(&result.url) {
+            Some(rewritten)
+                if !script.permissions.destination && !rewritten.keeps_host_of(&out.url) =>
+            {
+                tracing::info!(
+                    "[MITM] {} may not send {address} to another host",
+                    script.label()
+                );
+            }
             Some(rewritten) => {
                 out.url = rewritten;
                 changed = true;

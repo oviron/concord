@@ -1,8 +1,10 @@
 //! A connection to the control server: HTTP/2 inside the server's Noise channel.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::num::IntErrorKind;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use concord_tls::{TlsConnector, TlsOptions};
 use http::header::{CONNECTION, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER, UPGRADE};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt as _, Empty, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_WINDOW: u32 = 4 << 20;
 const CONNECTION_WINDOW: u32 = 1 << 30;
+const ASKED_WAIT_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
 const RETRY_AFTER_MIN: Duration = Duration::from_secs(5);
 const RETRY_AFTER_JITTER: Duration = Duration::from_secs(5);
@@ -162,6 +165,13 @@ fn refusal(err: &io::Error) -> Option<&Refusal> {
 pub(crate) fn retry_after(err: &NodeError) -> Option<Duration> {
     match err {
         NodeError::Retry(err) => refusal(err)?.wait,
+        _ => None,
+    }
+}
+
+pub(crate) fn refused_with(err: &NodeError) -> Option<StatusCode> {
+    match err {
+        NodeError::Retry(err) => Some(refusal(err)?.status),
         _ => None,
     }
 }
@@ -351,7 +361,12 @@ async fn bounded<T, E: From<io::Error>>(work: impl Future<Output = Result<T, E>>
         .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
 }
 
-async fn connect(env: &dyn Env, host: &str, port: u16, tls: bool) -> io::Result<BoxStream> {
+pub(super) async fn connect(
+    env: &dyn Env,
+    host: &str,
+    port: u16,
+    tls: bool,
+) -> io::Result<BoxStream> {
     let stream = env.dial(host, port, IpVersion::Dual).await?;
     if !tls {
         return Ok(stream);
@@ -360,12 +375,15 @@ async fn connect(env: &dyn Env, host: &str, port: u16, tls: bool) -> io::Result<
     Ok(Box::new(tls.connect_unaligned(stream, host).await?))
 }
 
-/// An HTTP/1.1 connection for one request, whose driver ends with the handle.
-async fn single_request(
+/// An HTTP/1.1 connection, whose driver ends with the handle.
+pub(super) async fn open_http<B>(
     stream: BoxStream,
     tasks: &Tasks,
-) -> io::Result<(http1::SendRequest<Empty<Bytes>>, AbortOnDropHandle<()>)> {
-    let handshake = http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream)).await;
+) -> io::Result<(http1::SendRequest<B>, AbortOnDropHandle<()>)>
+where
+    B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
+{
+    let handshake = http1::handshake::<_, B>(TokioIo::new(stream)).await;
     let (sender, connection) = handshake.map_err(io::Error::other)?;
     let driver = tasks.spawn(async move {
         // The request and the upgrade report what goes wrong.
@@ -386,7 +404,7 @@ async fn fetch_key(
     let mut path = format!("{}/key?v={CAPABILITY_VERSION}", server.prefix);
     for _ in 0..MAX_REDIRECTS {
         let stream = connect(env, &at.host, at.port, at.https).await?;
-        let (mut sender, _driver) = single_request(stream, tasks).await?;
+        let (mut sender, _driver) = open_http(stream, tasks).await?;
         let request = Request::get(&path)
             .header(HOST, at.authority())
             .header(CONNECTION, "close")
@@ -472,7 +490,7 @@ async fn upgrade_once(
     let prologue = format!("Tailscale Control Protocol v{version}");
     let (handshake, initiation) = Handshake::initialize(&prologue, machine, server_key, version);
     let stream = connect(env, &server.host, port, tls).await?;
-    let (mut sender, _driver) = single_request(stream, tasks).await?;
+    let (mut sender, _driver) = open_http(stream, tasks).await?;
     let request = Request::post("/ts2021")
         .header(HOST, join_host_port(&server.host, port))
         .header(UPGRADE, UPGRADE_PROTOCOL)
@@ -579,6 +597,19 @@ async fn refused(path: &str, response: Response<Incoming>) -> io::Error {
     })
 }
 
+/// The wait a `Retry-After` names, as seconds or as a date.
+pub(super) fn asked_wait(value: &str, now: OffsetDateTime) -> Option<Duration> {
+    let asked = match value.parse::<u64>() {
+        Ok(seconds) => Some(Duration::from_secs(seconds)),
+        Err(err) if *err.kind() == IntErrorKind::PosOverflow => Some(ASKED_WAIT_MAX),
+        Err(_) => {
+            let at = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+            Duration::try_from(at - now).ok()
+        }
+    };
+    asked.map(|wait| wait.min(ASKED_WAIT_MAX))
+}
+
 fn rate_limit_wait(
     status: StatusCode,
     retry_after: Option<&str>,
@@ -589,13 +620,7 @@ fn rate_limit_wait(
     if !limited {
         return None;
     }
-    let asked = retry_after.and_then(|value| match value.parse::<i64>() {
-        Ok(seconds) => u64::try_from(seconds).ok().map(Duration::from_secs),
-        Err(_) => {
-            let at = OffsetDateTime::parse(value, &Rfc2822).ok()?;
-            Duration::try_from(at - now).ok()
-        }
-    });
+    let asked = retry_after.and_then(|value| asked_wait(value, now));
     let usable = asked.filter(|wait| !wait.is_zero() && *wait <= RETRY_AFTER_MAX);
     Some(usable.unwrap_or_else(|| {
         RETRY_AFTER_MIN + rand::random_range(Duration::ZERO..RETRY_AFTER_JITTER)

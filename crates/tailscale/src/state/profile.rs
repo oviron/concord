@@ -498,6 +498,7 @@ pub(super) mod tests {
             accept_routes: true,
             exit_node: String::new(),
             exit_node_allow_lan_access: false,
+            https: Default::default(),
         }
     }
 

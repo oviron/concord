@@ -66,6 +66,16 @@ pub struct DomainSet {
     selects: Vec<u32>,
 }
 
+/// The arrays of a [`DomainSet`], wherever they are kept.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Trie<'a> {
+    pub(crate) leaves: &'a [u64],
+    pub(crate) label_bitmap: &'a [u64],
+    pub(crate) labels: &'a [u8],
+    pub(crate) ranks: &'a [u32],
+    pub(crate) selects: &'a [u32],
+}
+
 fn set_bit(bitmap: &mut Vec<u64>, i: usize, value: bool) {
     while (i >> 6) >= bitmap.len() {
         bitmap.push(0);
@@ -162,6 +172,26 @@ impl DomainSet {
         }
     }
 
+    pub(crate) fn view(&self) -> Trie<'_> {
+        Trie {
+            leaves: &self.leaves,
+            label_bitmap: &self.label_bitmap,
+            labels: &self.labels,
+            ranks: &self.ranks,
+            selects: &self.selects,
+        }
+    }
+
+    pub fn has(&self, host: &str) -> bool {
+        self.view().has(host)
+    }
+
+    pub fn foreach(&self, f: impl FnMut(&str) -> bool) {
+        self.view().foreach(f);
+    }
+}
+
+impl Trie<'_> {
     fn rank1(&self, i: usize) -> Option<usize> {
         let base = *self.ranks.get(i >> 6)? as usize;
         let word = self.label_bitmap.get(i >> 6).copied().unwrap_or(0);
@@ -187,7 +217,7 @@ impl DomainSet {
         Some(w * 64 + word.trailing_zeros() as usize)
     }
 
-    pub fn has(&self, host: &str) -> bool {
+    pub(crate) fn has(&self, host: &str) -> bool {
         self.walk(&RevKey::new(host)).unwrap_or(false)
     }
 
@@ -219,7 +249,7 @@ impl DomainSet {
                 let c = key.at(i);
                 loop {
                     fuel = fuel.checked_sub(1)?;
-                    if get_bit(&self.label_bitmap, bm_idx) {
+                    if get_bit(self.label_bitmap, bm_idx) {
                         while let Some((cursor_bm, cursor_i)) = stack.pop() {
                             let next_node = self.count_zeros(cursor_bm + 1)?;
                             let mut j = cursor_i;
@@ -227,13 +257,13 @@ impl DomainSet {
                                 j += 1;
                             }
                             if j == n {
-                                if get_bit(&self.leaves, next_node) {
+                                if get_bit(self.leaves, next_node) {
                                     return Some(true);
                                 }
                                 continue;
                             }
                             let mut next_bm = self.select1(next_node.checked_sub(1)?)? + 1;
-                            while !get_bit(&self.label_bitmap, next_bm) {
+                            while !get_bit(self.label_bitmap, next_bm) {
                                 fuel = fuel.checked_sub(1)?;
                                 if *self.labels.get(next_bm.checked_sub(next_node)?)? == STEP {
                                     bm_idx = next_bm;
@@ -258,7 +288,7 @@ impl DomainSet {
                 }
                 node_id = bm_idx.checked_sub(node_id)? + 1;
                 if i + 1 == n {
-                    if get_bit(&self.leaves, node_id) {
+                    if get_bit(self.leaves, node_id) {
                         return Some(true);
                     }
                     if stack.is_empty() {
@@ -272,12 +302,12 @@ impl DomainSet {
             }
             i += 1;
         }
-        Some(get_bit(&self.leaves, node_id))
+        Some(get_bit(self.leaves, node_id))
     }
 
     /// Visits the stored patterns a query can match: lowercase labels, `*` for one label, a leading
     /// `.` for sub-domains only. Exact and suffix-only entries are separate.
-    pub fn foreach(&self, mut f: impl FnMut(&str) -> bool) {
+    fn foreach(&self, mut f: impl FnMut(&str) -> bool) {
         let mut key: Vec<u8> = Vec::new();
         let mut budget = self.bits();
         self.keys(0, 0, &mut key, &mut budget, &mut |raw| {
@@ -301,7 +331,7 @@ impl DomainSet {
     ) -> bool {
         let mut parents = Vec::new();
         loop {
-            if matchable(key, get_bit(&self.leaves, node_id)) && !f(key) {
+            if matchable(key, get_bit(self.leaves, node_id)) && !f(key) {
                 return false;
             }
             loop {
@@ -309,7 +339,7 @@ impl DomainSet {
                     return false;
                 };
                 *budget = left;
-                if !get_bit(&self.label_bitmap, bm_idx) {
+                if !get_bit(self.label_bitmap, bm_idx) {
                     break;
                 }
                 let Some((parent, next)) = parents.pop() else {
@@ -334,7 +364,9 @@ impl DomainSet {
             (node_id, bm_idx) = (next_node, next_bm);
         }
     }
+}
 
+impl DomainSet {
     pub fn write_bin(&self, out: &mut Vec<u8>) {
         out.push(1);
         write_words(out, &self.leaves);
@@ -841,6 +873,7 @@ mod tests {
             "+.*.wild.org",
         ];
         let set = build(&patterns);
+        let set = set.view();
         let mut seen = 0;
         let mut budget = set.bits();
         assert!(set.keys(0, 0, &mut Vec::new(), &mut budget, &mut |_| {

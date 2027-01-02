@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use super::LOCAL_PIECE;
 use crate::jq::Jq;
+
+const SCRIPT: &str = "script-path";
 
 /// The MITM resources directory paired with its owning [`HomeDir`], so all reads and opens stay
 /// handle-relative and refuse symlinks, junctions, and hard links when elevated.
@@ -59,7 +62,13 @@ type Prepared = Result<(LocalBody, ResourceSeen), LineError>;
 /// read without touching disk a second time.
 #[derive(Default)]
 pub(crate) struct PreparedResources {
-    files: HashMap<FileRef, Prepared>,
+    files: HashMap<FileRef, PreparedFile>,
+}
+
+struct PreparedFile {
+    found: Prepared,
+    /// Read from the resources directory, neither pinned nor inline.
+    managed: bool,
 }
 
 impl PreparedResources {
@@ -72,9 +81,13 @@ impl PreparedResources {
         let mut out = Self::default();
         for file in file_refs(def) {
             out.files.entry(file).or_insert_with_key(|file| {
-                match (inline_files.contains_key(&file.name), pins.0.get(file)) {
-                    (false, Some(pinned)) => pinned.clone(),
-                    _ => load(dir, inline_files, file),
+                let given = match inline_files.get(&file.name) {
+                    Some(bytes) => Some(inline(bytes)),
+                    None => pins.0.get(file).cloned(),
+                };
+                PreparedFile {
+                    managed: given.is_none(),
+                    found: given.unwrap_or_else(|| load(dir, file)),
                 }
             });
         }
@@ -82,12 +95,13 @@ impl PreparedResources {
     }
 
     pub(crate) fn seen(&self, file: &FileRef) -> Option<Result<ResourceSeen, LineError>> {
-        self.files.get(file).map(seen_of)
+        self.files.get(file).map(|file| seen_of(&file.found))
     }
 
     /// What was read of `file`, noting in `records` that compiling consulted it.
     pub(crate) fn consult(&self, file: FileRef, records: &mut Vec<FileRecord>) -> Prepared {
-        let found = self.files.get(&file).cloned().unwrap_or_else(|| {
+        let found = self.files.get(&file).map(|file| file.found.clone());
+        let found = found.unwrap_or_else(|| {
             Err(LineError::resource(format!(
                 "{} {} was not prepared",
                 file.param,
@@ -126,10 +140,83 @@ impl PreparedResources {
 
     #[cfg(test)]
     fn read_one(dir: &ResourceDir, file: FileRef) -> Self {
-        let found = load(dir, &HashMap::new(), &file);
+        let found = load(dir, &file);
+        let managed = true;
         Self {
-            files: HashMap::from([(file, found)]),
+            files: HashMap::from([(file, PreparedFile { found, managed })]),
         }
+    }
+}
+
+enum AppliedFile {
+    /// Pinned, inline, or one that could not be read: what the apply found stands.
+    Found(Prepared),
+    /// In the resources directory, read again and held to this digest.
+    Managed([u8; 32]),
+}
+
+pub(crate) struct AppliedFiles {
+    dir: ResourceDir,
+    files: HashMap<FileRef, AppliedFile>,
+}
+
+impl AppliedFiles {
+    pub(crate) fn new(dir: ResourceDir, prepared: &PreparedResources) -> Self {
+        let keep = |(file, read): (&FileRef, &PreparedFile)| {
+            let kept = match &read.found {
+                Ok((_, ResourceSeen::Content(digest))) if read.managed => {
+                    AppliedFile::Managed(*digest)
+                }
+                found => AppliedFile::Found(found.clone()),
+            };
+            (file.clone(), kept)
+        };
+        let files = prepared.files.iter().map(keep).collect();
+        AppliedFiles { dir, files }
+    }
+
+    /// Every file but the scripts, which their own table holds compiled, and whether none that
+    /// the apply read is missing or changed.
+    pub(super) fn of_rules(&self) -> (PreparedResources, bool) {
+        let mut whole = true;
+        let rules = self.files.iter().filter(|(file, _)| file.param != SCRIPT);
+        let read = rules.map(|(file, kept)| {
+            let (found, managed) = (self.read(file, kept), false);
+            whole &= found.is_ok() || matches!(kept, AppliedFile::Found(_));
+            (file.clone(), PreparedFile { found, managed })
+        });
+        let files = read.collect();
+        (PreparedResources { files }, whole)
+    }
+
+    pub(super) fn script(&self, path: &str) -> Result<Bytes, LineError> {
+        let file = FileRef::new(SCRIPT, path, FileKind::Whole);
+        let found = self.files.get(&file).map(|kept| self.read(&file, kept));
+        match found {
+            Some(Ok((LocalBody::Bytes(source), _))) => Ok(source),
+            Some(Err(err)) => Err(err),
+            _ => Err(resource_read_error(
+                SCRIPT,
+                path,
+                ErrorKind::NotFound.into(),
+            )),
+        }
+    }
+
+    fn read(&self, file: &FileRef, kept: &AppliedFile) -> Prepared {
+        let digest = match kept {
+            AppliedFile::Found(found) => return found.clone(),
+            AppliedFile::Managed(digest) => ResourceSeen::Content(*digest),
+        };
+        let (param, name) = (file.param, quote(&file.name));
+        load(&self.dir, file)
+            .and_then(|(body, seen)| match seen == digest {
+                true => Ok((body, seen)),
+                false => Err(LineError::resource(format!(
+                    "{param} {name} is not what was applied"
+                ))),
+            })
+            .inspect_err(|err| tracing::warn!("[MITM] what uses it is left out: {err}"))
     }
 }
 
@@ -199,7 +286,7 @@ fn file_refs(def: &MitmDef) -> impl Iterator<Item = FileRef> + '_ {
         _ => None,
     });
     let scripts = def.script.iter().filter_map(|line| match &line.read {
-        Read::Ok(script) => Some(FileRef::new("script-path", &script.path, FileKind::Whole)),
+        Read::Ok(script) => Some(FileRef::new(SCRIPT, &script.path, FileKind::Whole)),
         _ => None,
     });
     jq.chain(maps).chain(scripts)
@@ -212,7 +299,7 @@ pub struct PinKey(FileRef);
 impl PinKey {
     /// `None` for a parameter no section reads a file for.
     pub fn new(param: &str, name: &str, whole: bool) -> Option<PinKey> {
-        let param = ["jq file", "data", "script-path"]
+        let param = ["jq file", "data", SCRIPT]
             .into_iter()
             .find(|known| *known == param)?;
         let kind = if whole {
@@ -324,11 +411,12 @@ fn seen_of(found: &Prepared) -> Result<ResourceSeen, LineError> {
         .map_err(Clone::clone)
 }
 
-fn load(dir: &ResourceDir, inline_files: &HashMap<String, Vec<u8>>, file: &FileRef) -> Prepared {
-    if let Some(bytes) = inline_files.get(&file.name) {
-        let digest = ResourceSeen::Content(Sha256::digest(bytes).into());
-        return Ok((LocalBody::Bytes(Bytes::copy_from_slice(bytes)), digest));
-    }
+fn inline(bytes: &[u8]) -> Prepared {
+    let digest = ResourceSeen::Content(Sha256::digest(bytes).into());
+    Ok((LocalBody::Bytes(Bytes::copy_from_slice(bytes)), digest))
+}
+
+fn load(dir: &ResourceDir, file: &FileRef) -> Prepared {
     match file.kind {
         FileKind::LocalRaw => local_file(dir, &file.name),
         FileKind::Whole => read_resource_seen(dir, file.param, &file.name)

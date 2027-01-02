@@ -49,6 +49,24 @@ impl MappedFile {
         Ok(MappedFile(Inner::Heap(bytes)))
     }
 
+    /// The mapping alone, `None` where there is none to have. It takes no heap, so the only limit
+    /// on the file's length is what a slice can hold.
+    pub fn map(file: &std::fs::File) -> Option<MappedFile> {
+        #[cfg(unix)]
+        {
+            let len = check_slice_len(file.metadata().ok()?.len(), u64::MAX).ok()?;
+            if len == 0 {
+                return None;
+            }
+            map(file, len).map(MappedFile)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
     /// Whether the bytes are a file mapping rather than a heap copy.
     pub fn is_mapped(&self) -> bool {
         match &self.0 {

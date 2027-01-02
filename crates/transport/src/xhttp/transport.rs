@@ -147,7 +147,7 @@ impl Transport {
         resets: Arc<Resets>,
     ) -> Arc<Transport> {
         if http1 {
-            return Arc::new(Transport::H1(H1Transport::new(dial)));
+            return Arc::new(Transport::H1(H1Transport::new(dial, tasks)));
         }
         Arc::new(Transport::H2(H2Transport {
             dial,

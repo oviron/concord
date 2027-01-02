@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use time::OffsetDateTime;
 
@@ -13,6 +14,8 @@ pub struct Digest {
     pub exit_node: String,
     pub exit_wanted: bool,
     pub dns: DigestDns,
+    /// The node's own name, while the network offers a certificate for it.
+    pub cert_name: Option<Arc<str>>,
 }
 
 impl Digest {

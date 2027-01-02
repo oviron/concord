@@ -100,6 +100,7 @@ impl AdmissionProbe {
                 udp: udp.iter().copied().collect(),
                 ..Default::default()
             },
+            own_ports: Default::default(),
             handler: self.clone(),
         }
     }

@@ -91,7 +91,6 @@ impl DiscoKeys {
 struct Remote {
     path: Path,
     disco: DiscoKeys,
-    wireguard_only: bool,
 }
 
 struct Pinging {
@@ -174,11 +173,10 @@ impl Magic {
         for peer in &map.peers {
             let mut remote = old
                 .remove(&peer.key)
-                .filter(|remote| remote.wireguard_only == peer.wireguard_only)
+                .filter(|remote| remote.path.wireguard_only == peer.wireguard_only)
                 .unwrap_or_else(|| Remote {
-                    path: Path::new(peer.wireguard_only, map.silent),
+                    path: Path::new(peer.wireguard_only),
                     disco: DiscoKeys::default(),
-                    wireguard_only: peer.wireguard_only,
                 });
             remote.disco.set_control(peer.disco);
             let disco = remote.disco.active().copied();
@@ -244,9 +242,7 @@ impl Magic {
         let regions = &self.relays.map().regions;
         let nearest = nearest.filter(|nearest| regions.contains_key(nearest));
         let chosen = nearest.or(home).or_else(|| {
-            let usable = regions.iter().filter(|(_, region)| {
-                !region.no_measure_no_home && region.nodes.iter().any(|node| !node.stun_only)
-            });
+            let usable = regions.iter().filter(|(_, region)| region.can_be_home());
             usable.map(|(id, _)| *id).choose(&mut rand::rng())
         });
         self.set_home(chosen, now);
@@ -652,6 +648,7 @@ pub(crate) mod tests {
             relays: Arc::new(RelayMap::default()),
             silent: false,
             transport: Transport::Any,
+            cert_name: None,
         }
     }
 

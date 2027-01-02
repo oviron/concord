@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use concord_common::Tasks;
-use concord_common::cidr::IpCidrSet;
+use concord_common::cidr::{IpCidrSet, IpRanges};
 use concord_config::tun::TunConfig;
 use concord_tun::{AddressSets, Backend, Marks, Redirect, RedirectOptions, Refusal};
 use tokio::sync::watch;
@@ -77,7 +77,7 @@ type Lookup<'a> = dyn Fn(&str) -> Option<Option<IpCidrSet>> + 'a;
 fn ranges_in(providers: Option<&RuleProviders>) -> impl Fn(&str) -> Option<Option<IpCidrSet>> {
     move |name| {
         let set = providers?.get(name)?.handle.load();
-        Some(set.ip_ranges().cloned())
+        Some(set.ip_ranges().map(IpRanges::to_set))
     }
 }
 
@@ -126,8 +126,8 @@ impl RouteSets {
             for name in names {
                 // As in mihomo, a provider of another behavior contributes nothing.
                 if let Some(ranges) = lookup(name)? {
-                    v4.extend_from_slice(ranges.v4_ranges());
-                    v6.extend_from_slice(ranges.v6_ranges());
+                    v4.extend_from_slice(ranges.ranges().v4);
+                    v6.extend_from_slice(ranges.ranges().v6);
                 }
             }
             Some(IpCidrSet::from_ranges(v4, v6))
@@ -187,21 +187,18 @@ impl RouteSets {
 
 fn with_empty_families_whole(set: IpCidrSet) -> IpCidrSet {
     let all = everything();
-    let v4 = if set.v4_ranges().is_empty() {
-        &all
-    } else {
-        &set
-    };
-    let v6 = if set.v6_ranges().is_empty() {
-        &all
-    } else {
-        &set
-    };
-    IpCidrSet::from_ranges(v4.v4_ranges().to_vec(), v6.v6_ranges().to_vec())
+    let (all, mut whole) = (all.ranges(), set.ranges());
+    if whole.v4.is_empty() {
+        whole.v4 = all.v4;
+    }
+    if whole.v6.is_empty() {
+        whole.v6 = all.v6;
+    }
+    whole.to_set()
 }
 
 fn everything() -> IpCidrSet {
-    IpCidrSet::from_ranges(vec![(0, u32::MAX)], vec![(0, u128::MAX)])
+    IpCidrSet::from_ranges(vec![[0, u32::MAX]], vec![[0, u128::MAX]])
 }
 
 #[cfg(test)]
@@ -396,8 +393,8 @@ mod tests {
 
     fn lookup(name: &str) -> Option<Option<IpCidrSet>> {
         match name {
-            "cn" => Some(Some(IpCidrSet::from_ranges(vec![(10, 20)], vec![]))),
-            "cn6" => Some(Some(IpCidrSet::from_ranges(vec![], vec![(30, 40)]))),
+            "cn" => Some(Some(IpCidrSet::from_ranges(vec![[10, 20]], vec![]))),
+            "cn6" => Some(Some(IpCidrSet::from_ranges(vec![], vec![[30, 40]]))),
             "domains" => Some(None),
             "loading" => Some(Some(IpCidrSet::default())),
             _ => None,
@@ -422,9 +419,9 @@ mod tests {
     #[test]
     fn an_include_set_takes_the_whole_of_a_family_it_has_no_ranges_for() {
         let cases = [
-            (&["cn", "loading"][..], vec![(10, 20)], vec![(0, u128::MAX)]),
-            (&["cn6", "domains"], vec![(0, u32::MAX)], vec![(30, 40)]),
-            (&["cn", "cn6"], vec![(10, 20)], vec![(30, 40)]),
+            (&["cn", "loading"][..], vec![[10, 20]], vec![[0, u128::MAX]]),
+            (&["cn6", "domains"], vec![[0, u32::MAX]], vec![[30, 40]]),
+            (&["cn", "cn6"], vec![[10, 20]], vec![[30, 40]]),
         ];
         for (names, v4, v6) in cases {
             let sets = named(names, &[]).read(&lookup).unwrap();
@@ -444,7 +441,7 @@ mod tests {
         let one_family = named(&[], &["cn"]).read(&lookup).unwrap();
         assert_eq!(
             one_family.exclude,
-            Some(IpCidrSet::from_ranges(vec![(10, 20)], vec![]))
+            Some(IpCidrSet::from_ranges(vec![[10, 20]], vec![]))
         );
     }
 }

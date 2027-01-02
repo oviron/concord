@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use concord_common::{Network, PacketBuf, RoundPayload, UdpPayload};
-use concord_netstack::icmp::build_port_unreachable;
+use concord_netstack::icmp::{build_port_unreachable, quoted_connection};
 use concord_netstack::wire::{
     DropReason, IpView, L4Checksum, L4Kind, Parsed, UDP_HEADER, UdpView, build_echo_reply,
     parse_packet, parse_udp, parse_udp_unverified,
@@ -219,6 +219,13 @@ impl<D: Device> Driver<D> {
     fn on_icmp<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
         // A forwarded UDP session gets no ICMP error, as in sing-tun (`stack_go_dial.go:217-222`).
         if !is_echo_request(view) {
+            if let Some((local, remote)) = quoted_connection(view)
+                && let Route::Forwarded =
+                    self.queue
+                        .route_unbound(local, remote, false, view.packet, &self.pool.stats)
+            {
+                return;
+            }
             self.tcp.flush(gather);
             let mut egress = PoolEgress::new(&self.pool, &self.dev, self.tx_empty());
             self.tcp.icmp_error(view, &mut egress);

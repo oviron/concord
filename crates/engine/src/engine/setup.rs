@@ -165,7 +165,8 @@ impl Engine {
         plan.accept.listen(&mut built.applied, !accepted, previous);
         let applied = &built.applied;
         let controller = &applied.general.external_controller;
-        peer_ports::refuse_own_ports(applied, controller, state.listeners.system_proxy())?;
+        let system_proxy = state.listeners.system_proxy();
+        let own_ports = peer_ports::refuse_own_ports(applied, controller, system_proxy)?;
         #[cfg(any(test, feature = "test-support"))]
         self.pause_after_setup_read().await;
         let (save, pins) = self
@@ -178,19 +179,16 @@ impl Engine {
                 plan.accept,
             )
             .await?;
-        let prepared_mitm = self
-            .mitm
-            .prepare_apply(
-                mitm_term,
-                &built.mitm,
-                std::mem::take(&mut built.modules),
-                mitm_limits,
-                built.trust.clone(),
-                pins,
-                self.env.proxy_tasks.tasks(),
-                built.applied.general.etag_support,
-            )
-            .await?;
+        let mitm = super::mitm::Applied {
+            section: built.mitm.clone(),
+            modules: std::mem::take(&mut built.modules),
+            limits: mitm_limits,
+            trust: built.trust.clone(),
+            pins,
+            tasks: self.env.proxy_tasks.tasks(),
+            etag_support: built.applied.general.etag_support,
+        };
+        let prepared_mitm = self.mitm.prepare_apply(mitm_term, mitm).await?;
 
         let engine = Arc::clone(self);
         let warnings = built.warnings.read();
@@ -201,6 +199,7 @@ impl Engine {
             options: plan.options,
             selections,
             built,
+            own_ports,
             mitm: prepared_mitm,
             save,
             held,

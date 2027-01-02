@@ -61,7 +61,7 @@ pub unsafe extern "C" fn concord_start(options: *const ConcordIosOptions) -> i32
 }
 
 /// The system's memory pressure as `core.setPressure` takes it: 0 none, 1 warning, 2 and up critical.
-/// Does nothing before the core runs.
+/// The core releases memory and looks at once at how much it holds. Does nothing before it runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn concord_memory_pressure(level: i32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -69,6 +69,15 @@ pub extern "C" fn concord_memory_pressure(level: i32) {
             core.set_pressure(level);
         }
     }));
+}
+
+/// Whether the core holds as much memory as it closes every connection at; false before it runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn concord_memory_short() -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        CORE.get().is_some_and(|core| core.is_out_of_memory())
+    }))
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -81,6 +90,7 @@ mod tests {
         Some(MemoryBudget {
             limit: NonZeroU64::new(limit)?,
             safety_margin: NonZeroU64::new(safety_margin)?,
+            tight_margin: HostProfile::ios().resources.memory?.tight_margin,
         })
     }
 

@@ -89,7 +89,7 @@ impl Authority {
         signature::admits(&self.chain.state, node, signature)
     }
 
-    pub(crate) fn refusals(&self, peers: &[Candidate<'_>]) -> Vec<Option<Refusal>> {
+    pub(crate) fn refusals(&self, peers: &[Candidate]) -> Vec<Option<Refusal>> {
         signature::refusals(&self.chain.state, peers)
     }
 

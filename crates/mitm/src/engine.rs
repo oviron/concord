@@ -8,31 +8,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::intercept::{
-    ConnInterceptor, FlowName, InterceptFlow, Offer, SERVER_NAME_WAIT, UpstreamDialer,
-};
+use concord_common::intercept::{ConnInterceptor, FlowName, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::sync::{AtomicU64, lock};
 use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification, Undecrypted};
-use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use crate::admission::{Admission, Opening};
 use crate::body_pool::{BodyPermit, BodyPool};
 use crate::ca::Authority;
 use crate::capture::CaptureStore;
-use crate::clienthello::{
-    Alpn, ClientHello, HelloError, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello,
-};
+use crate::clienthello::{Alpn, Peeker};
 use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
-use crate::limits::{
-    HttpCeilings, JqGate, Limits, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPermit,
-    ScriptPool,
-};
+use crate::limits::{HttpCeilings, JqGate, Limits, Pressure, ScriptPermit, ScriptPool};
 use crate::regexes::RegexPool;
 use crate::script::{Grant, OUT_OF_MEMORY, Script, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session, Unopened};
@@ -40,21 +33,16 @@ use crate::shortage::{self, Room, Shortage, Unrun};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::task::Tasks;
 
-const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
+mod first_bytes;
+
+use first_bytes::{Sniffed, is_silent, read_hello, sniff};
+
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIC_CACHE_SIZE: usize = 4096;
-const HTTP_METHODS: [&[u8]; 8] = [
-    b"GET ",
-    b"POST ",
-    b"PUT ",
-    b"HEAD ",
-    b"DELETE ",
-    b"OPTIONS ",
-    b"PATCH ",
-    b"TRACE ",
-];
+/// Stands in the log for every connection without a name, or each address would have its line.
+const UNNAMED: &str = "a connection to an address alone";
 
 pub(crate) const ALPN_HTTP1: &str = "http/1.1";
 pub(crate) const ALPN_H2: &str = "h2";
@@ -76,6 +64,7 @@ pub(crate) struct Shared {
     pub jq: JqGate,
     pub http: Option<HttpCeilings>,
     pub room: Arc<Room>,
+    pub admission: Option<Admission>,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
     /// The connections being decrypted, those of engines winding down included.
@@ -155,14 +144,6 @@ fn fmt_ip(ip: std::net::IpAddr, buf: &mut [u8; 45]) -> &str {
     std::str::from_utf8(&buf[..len]).unwrap_or_default()
 }
 
-fn looks_like_http(data: &[u8]) -> bool {
-    HTTP_METHODS.iter().any(|method| data.starts_with(method))
-}
-
-fn may_become_http(data: &[u8]) -> bool {
-    HTTP_METHODS.iter().any(|method| method.starts_with(data))
-}
-
 fn refused_certificate(err: &io::Error) -> bool {
     let Some(rustls::Error::AlertReceived(alert)) = err
         .get_ref()
@@ -231,9 +212,6 @@ impl Core {
         if !self.admits(flow) {
             return Ok(false);
         }
-        if self.shared.pressure.level() >= PRESSURE_RELAY {
-            return left(self.tell_listed(flow, Undecrypted::Pressure));
-        }
         let hosts = &self.config.hosts;
         let port = flow.port;
         let domain = flow.domain();
@@ -241,7 +219,7 @@ impl Core {
             return Ok(true);
         }
         if port == HTTPS_PORT && !self.has_authority() {
-            return left(self.tell_listed(flow, Undecrypted::Untrusted));
+            return left(self.tell_unread(flow, Undecrypted::Untrusted));
         }
         if !domain.is_empty() {
             let listed = self.lists(flow);
@@ -276,16 +254,12 @@ impl Core {
         !excluded && !flow.is_own() && self.config.sources.allows(flow.meta.src.ip())
     }
 
-    fn may_decrypt(&self) -> bool {
-        self.shared.pressure.level() < PRESSURE_RELAY && self.has_authority()
-    }
-
     /// Whether the server name its client sends could list a flow its own name does not.
     fn reads_server_name(&self, flow: &InterceptFlow) -> bool {
         flow.port == HTTPS_PORT
             && !flow.name.is_sniffed()
             && self.config.hosts.includes_port(HTTPS_PORT)
-            && self.may_decrypt()
+            && self.has_authority()
             && self.admits(flow)
     }
 
@@ -346,6 +320,24 @@ impl Core {
         (self.config.decrypt_tls && self.lists(flow)).then(|| self.tell(why, flow.domain(), None))
     }
 
+    fn tell_unread(&self, flow: &InterceptFlow, why: Undecrypted) -> Option<Undecrypted> {
+        if !self.config.decrypt_tls {
+            return None;
+        }
+        if !flow.domain().is_empty() {
+            return self.tell_listed(flow, why);
+        }
+        let hosts = &self.config.hosts;
+        if flow.port != HTTPS_PORT || !hosts.includes_port(HTTPS_PORT) {
+            return None;
+        }
+        self.tell(why, UNNAMED, None);
+        let ip = flow.dst_ip?;
+        hosts
+            .matches(fmt_ip(ip, &mut [0u8; 45]), flow.port)
+            .then_some(why)
+    }
+
     fn tell_unlisted(&self, flow: &InterceptFlow, sent: &str) -> Option<Undecrypted> {
         let dialed = flow.name.dialed()?;
         let listed = self.config.hosts.matches(dialed, flow.port);
@@ -358,11 +350,11 @@ impl Core {
     }
 
     pub fn drop_quic(&self, flow: &InterceptFlow) -> bool {
-        if !self.config.auto_quic_block || !self.may_decrypt() || !self.admits(flow) {
+        if !self.config.auto_quic_block || !self.has_authority() || !self.admits(flow) {
             return false;
         }
         let (None, Some(ip)) = (flow.name.rule(), flow.dst_ip) else {
-            return self.config.hosts.matches(flow.domain(), flow.port);
+            return self.lists(flow);
         };
         let key = (ip, flow.port);
         let cached = lock(&self.quic).get(&key);
@@ -390,38 +382,16 @@ impl Core {
         self.shared.sessions.used()
     }
 
-    /// Tells why a connection is left to the tunnel, if it is.
-    fn check_room(&self, is_full: bool, host: &str) -> Result<(), Undecrypted> {
-        let why = if self.shared.room.check() {
-            Undecrypted::Pressure
-        } else if is_full {
-            Undecrypted::Sessions
-        } else {
-            return Ok(());
-        };
-        Err(self.tell(why, host, None))
+    async fn admit(&self) -> Option<Opening> {
+        match &self.shared.admission {
+            Some(admission) => Some(admission.enter().await),
+            None => None,
+        }
     }
 
     pub fn enter_session(&self, host: &str) -> Result<BodyPermit, Undecrypted> {
         let slot = self.shared.sessions.try_acquire(1);
-        self.check_room(slot.is_none(), host)?;
-        slot.ok_or(Undecrypted::Sessions)
-    }
-
-    pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), Shortage> {
-        match kind {
-            // Skipping a routing script could bypass what it rejects.
-            ScriptKind::Rule | ScriptKind::Dns => return Ok(()),
-            ScriptKind::HttpRequest
-            | ScriptKind::HttpResponse
-            | ScriptKind::Cron
-            | ScriptKind::Event
-            | ScriptKind::Generic => {}
-        }
-        if self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS {
-            return Err(Shortage::Pressure);
-        }
-        Ok(())
+        slot.ok_or_else(|| self.tell(Undecrypted::Sessions, host, None))
     }
 
     pub async fn invoke(
@@ -433,17 +403,16 @@ impl Core {
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(Unrun::Short(Shortage::Turn));
         };
-        self.check_script_pressure(script.kind)
-            .map_err(Unrun::Short)?;
         invocation.kind = script.kind;
-        let has_body = invocation.body().is_some_and(|body| !body.is_empty());
+        let body = invocation.body().map_or(0, bytes::Bytes::len);
         let left = self.shared.room.left();
-        let Some(heap) = shortage::script_heap(left, has_body, slot.memory_limit()) else {
+        let Some(heap) = shortage::script_heap(left, body, slot.memory_limit()) else {
             return Err(Unrun::Short(Shortage::Memory));
         };
         invocation.name.clone_from(&script.name);
         invocation.path.clone_from(&script.path);
         invocation.argument.clone_from(&script.argument);
+        invocation.permissions = script.permissions;
         invocation.body_mode = script.body_mode;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
@@ -453,6 +422,7 @@ impl Core {
             memory: heap,
             bodies: self.shared.bodies.clone(),
             trust: self.trust.clone(),
+            source: self.config.rules.source_of(script, self),
         };
         let events = self.shared.events.clone();
         let (connection, exchange) = (invocation.connection, invocation.exchange);
@@ -553,7 +523,8 @@ impl MitmEngine {
             return declined(peeker, Some(why));
         }
         let (open, most) = core.shared.sessions.usage();
-        if let Err(why) = core.check_room(open >= most, &server_name) {
+        if open >= most {
+            let why = core.tell(Undecrypted::Sessions, &server_name, None);
             return declined(peeker, Some(why));
         }
         let session = Session::new(
@@ -562,16 +533,21 @@ impl MitmEngine {
             server_name.clone(),
             flow.clone(),
         );
-        tokio::select! {
+        let connected = async {
+            let opening = core.admit().await;
+            session.connect().await.map(|()| opening)
+        };
+        let opening = tokio::select! {
             biased;
-            opened = session.connect() => if let Err(unopened) = opened {
-                return self.unopened(&server_name, peeker, unopened);
+            connected = connected => match connected {
+                Ok(opening) => opening,
+                Err(unopened) => return self.unopened(&server_name, peeker, unopened),
             },
             () = peeker.closed() => {
                 session.release();
                 return Offer::Taken;
             }
-        }
+        };
         // Taken only now, so that connections waiting for their servers keep no other out.
         let slot = match core.enter_session(&server_name) {
             Ok(slot) => slot,
@@ -617,6 +593,7 @@ impl MitmEngine {
         };
         match accepted {
             Ok(tls) => {
+                drop(opening);
                 session.decrypted();
                 let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
                 let retired = ca.retired().clone();
@@ -659,69 +636,6 @@ impl MitmEngine {
     }
 }
 
-enum Sniffed {
-    /// A TLS record, whose ClientHello is due by the deadline.
-    Tls(Instant),
-    Http,
-    Other(Option<Undecrypted>),
-}
-
-/// False for a failed read, which is left to whoever reads next.
-async fn is_silent(peeker: &mut Peeker, listed: bool) -> bool {
-    let first = async {
-        if listed {
-            peeker.fill(1).await
-        } else {
-            peeker.read_ahead().await
-        }
-    };
-    let read = timeout(SERVER_NAME_WAIT, first).await;
-    if peeker.buf.is_empty() {
-        peeker.buf = Vec::new();
-    }
-    read.is_err()
-}
-
-/// What a connection's first bytes begin: a TLS record, an HTTP request, or neither.
-async fn sniff(peeker: &mut Peeker) -> Sniffed {
-    match timeout(FIRST_BYTE_WAIT, peeker.fill(1)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Sniffed::Other(None),
-        Err(_) => return Sniffed::Other(Some(Undecrypted::Silent)),
-    }
-    let deadline = Instant::now() + HEAD_WAIT;
-    if peeker.buf.first() == Some(&RECORD_TYPE_HANDSHAKE) {
-        return Sniffed::Tls(deadline);
-    }
-    let method = async {
-        while !looks_like_http(&peeker.buf) {
-            let more = peeker.buf.len() + 1;
-            if !may_become_http(&peeker.buf) {
-                return Sniffed::Other(Some(Undecrypted::Foreign));
-            }
-            if peeker.fill(more).await.is_err() {
-                return Sniffed::Other(None);
-            }
-        }
-        Sniffed::Http
-    };
-    timeout_at(deadline, method)
-        .await
-        .unwrap_or(Sniffed::Other(Some(Undecrypted::Silent)))
-}
-
-async fn read_hello(
-    peeker: &mut Peeker,
-    served: &[&str],
-    deadline: Instant,
-) -> Result<ClientHello<'static>, Undecrypted> {
-    match timeout_at(deadline, peek_client_hello(peeker, served)).await {
-        Ok(Ok(hello)) => Ok(hello),
-        Ok(Err(HelloError::NotClientHello | HelloError::Io(_))) => Err(Undecrypted::Malformed),
-        Err(_) => Err(Undecrypted::Silent),
-    }
-}
-
 fn declined(peeker: Peeker, why: Option<Undecrypted>) -> Offer {
     let (stream, head) = peeker.into_parts();
     Offer::Declined { stream, head, why }
@@ -740,7 +654,7 @@ impl ConnInterceptor for MitmEngine {
             return Offer::Declined { stream, head, why };
         }
         let mut peeker = Peeker::new(stream, head);
-        if flow.port == HTTPS_PORT && is_silent(&mut peeker, matched).await {
+        if flow.port == HTTPS_PORT && is_silent(&mut peeker, matched, flow).await {
             let (stream, _) = peeker.into_parts();
             return Offer::Silent { stream };
         }
@@ -757,6 +671,12 @@ impl ConnInterceptor for MitmEngine {
                 return declined(peeker, why);
             }
             Sniffed::Http => {}
+        }
+        // A client that has sent its request may have closed its side: it is served all the same.
+        tokio::select! {
+            biased;
+            _ = core.admit() => {}
+            () = peeker.closed() => {}
         }
         let slot = match core.enter_session(&host_of(flow)) {
             Ok(slot) => slot,
@@ -787,69 +707,7 @@ impl ConnInterceptor for MitmEngine {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
-
     use super::*;
-
-    #[test]
-    fn http_methods_are_told_by_their_first_bytes() {
-        assert!(looks_like_http(b"GET / HTTP/1.1"));
-        assert!(looks_like_http(b"OPTIONS *"));
-        assert!(!looks_like_http(b"SSH-2.0-OpenSSH_9.9\r\n"));
-        assert!(!looks_like_http(b"GE"));
-    }
-
-    fn peeker() -> (tokio::io::DuplexStream, Peeker) {
-        let (far, near) = tokio::io::duplex(1 << 16);
-        (far, Peeker::new(Box::new(near), Vec::new()))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_first_byte_and_a_slow_hello_are_still_read() {
-        let wire = crate::engine_tests::hello("slow.example.test", &["http/1.1"]);
-        let (mut far, mut peeker) = peeker();
-        let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(4900)).await;
-            far.write_all(wire.get(..1).unwrap()).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(9)).await;
-            far.write_all(wire.get(1..).unwrap()).await.unwrap();
-            far
-        });
-        let Sniffed::Tls(deadline) = sniff(&mut peeker).await else {
-            panic!("the first byte was not read");
-        };
-        let hello = read_hello(&mut peeker, &[ALPN_HTTP1], deadline).await;
-        assert_eq!(hello.unwrap().server_name, "slow.example.test");
-        drop(writer.await.unwrap());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_client_is_given_up_on_after_five_seconds() {
-        let (_far, mut peeker) = peeker();
-        let started = Instant::now();
-        assert!(matches!(sniff(&mut peeker).await, Sniffed::Other(_)));
-        assert_eq!(started.elapsed(), Duration::from_secs(5));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bytes_no_request_starts_with_are_relayed_at_once() {
-        for wire in [&b"\x00\x01"[..], b"GEX"] {
-            let (mut far, mut peeker) = peeker();
-            far.write_all(wire).await.unwrap();
-            let started = Instant::now();
-            assert!(matches!(sniff(&mut peeker).await, Sniffed::Other(_)));
-            assert_eq!(started.elapsed(), Duration::ZERO, "{wire:?}");
-        }
-        let (mut far, mut peeker) = peeker();
-        far.write_all(b"GET").await.unwrap();
-        let started = Instant::now();
-        assert!(matches!(sniff(&mut peeker).await, Sniffed::Other(_)));
-        assert_eq!(
-            started.elapsed(),
-            Duration::from_secs(10),
-            "a method still arriving"
-        );
-    }
 
     #[test]
     fn the_quic_cache_stays_bounded() {

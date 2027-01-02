@@ -1,3 +1,5 @@
+use concord_config::provider::{ProxySource, RuleSource};
+use concord_config::{LoadOptions, RawConfig, load_raw};
 use serde_json::json;
 
 use super::*;
@@ -184,4 +186,92 @@ fn an_empty_source_is_refused_as_an_empty_profile_is() {
     assert_eq!(error.stage, Stage::Source);
     assert_eq!(error.error.path.as_deref(), Some("/source/path"));
     assert!(error.to_string().contains("empty"), "{error}");
+}
+
+/// Each provider of a source that a host loads, with the file it is saved to or read from.
+fn provider_files(source: &str, providers: Option<&str>) -> Vec<(String, Option<String>)> {
+    let files = Files::new();
+    files.put("source.yaml", source);
+    let mut wanted = json!({"source": {"path": "source.yaml"}});
+    if let Some(dir) = providers {
+        wanted["providers"] = dir.into();
+    }
+    let (document, _) = files.make(wanted).unwrap();
+    let raw = RawConfig::from_document(document).unwrap();
+    let profile = load_raw(raw, &LoadOptions::default()).unwrap();
+    let proxies = profile.proxy_providers.into_iter().map(|provider| {
+        let file = match provider.source {
+            ProxySource::File { path } => Some(path),
+            ProxySource::Http(http) => Some(http.path),
+            ProxySource::Inline { .. } => None,
+        };
+        (provider.name, file)
+    });
+    let rules = profile.rule_providers.into_iter().map(|provider| {
+        let file = match provider.source {
+            RuleSource::File { path } => Some(path),
+            RuleSource::Http(http) => Some(http.path),
+            RuleSource::Inline { .. } => None,
+        };
+        (provider.name, file)
+    });
+    proxies.chain(rules).collect()
+}
+
+fn assert_confined(section: &str, kind: &str) {
+    let source = format!(
+        "{section}:\n  \
+           remote: {{Path: own.yaml, type: http, url: 'https://example.com/s', path: own.yaml}}\n  \
+           local: {{PATH: own.yaml, type: file}}\n  \
+           hidden: {{Type: http, type: inline, url: 'https://example.com/s', Path: own.yaml}}\n"
+    );
+    let found = provider_files(&source, Some("providers/1"));
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["remote", "local", "hidden"]);
+    for (name, file) in &found {
+        let inside = format!("providers/1/{kind}/");
+        assert_eq!(file.is_none(), name == "hidden", "{name}: {file:?}");
+        assert!(
+            file.as_ref().is_none_or(|file| file.starts_with(&inside)),
+            "{name}: {file:?}"
+        );
+    }
+}
+
+#[test]
+fn no_spelling_of_a_key_moves_a_proxy_provider_out_of_the_hosts_directory() {
+    assert_confined("proxy-providers", "proxies");
+}
+
+#[test]
+fn no_spelling_of_a_key_moves_a_rule_provider_out_of_the_hosts_directory() {
+    assert_confined("rule-providers", "rules");
+}
+
+#[test]
+fn a_provider_section_spelled_otherwise_brings_no_provider() {
+    for section in [
+        "Proxy-Providers",
+        "proxy_providers",
+        "Rule-Providers",
+        "rule_providers",
+    ] {
+        let source = format!("{section}:\n  own: {{type: file, path: own.yaml}}\n");
+        assert_eq!(
+            provider_files(&source, Some("providers/1")),
+            [],
+            "{section}"
+        );
+    }
+}
+
+#[test]
+fn a_path_alone_is_read_in_any_case() {
+    for section in ["proxy-providers", "rule-providers"] {
+        for key in ["path", "Path"] {
+            let source = format!("{section}:\n  own: {{type: file, {key}: own.yaml}}\n");
+            let own = ("own".to_string(), Some("own.yaml".to_string()));
+            assert_eq!(provider_files(&source, None), [own], "{section}, {key}");
+        }
+    }
 }

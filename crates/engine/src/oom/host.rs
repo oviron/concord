@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use concord_common::pressure::MemoryPressure;
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::{PacketBuf, Tasks};
 use concord_tunnel::{ConnTable, Tunnel};
 
-use super::arbiter::PressureArbiter;
+use super::arbiter::{Levels, PressureArbiter, Release};
 use super::{TickOutcome, TriggerAction};
 use crate::engine::Engine;
 
@@ -24,7 +23,7 @@ pub(super) struct EngineWatchdogHost {
 }
 
 impl EngineWatchdogHost {
-    pub(super) fn apply_outcome(&self, outcome: TickOutcome) {
+    pub(super) fn apply_outcome(&self, levels: &mut Levels, outcome: TickOutcome) {
         if matches!(outcome.trigger, Some(TriggerAction::Enforce(_))) {
             self.table.close_all();
             if let Some(runtime) = self.tunnel.runtime() {
@@ -33,16 +32,15 @@ impl EngineWatchdogHost {
             }
         }
 
-        let purge = outcome.trigger.is_some() || outcome.idle_release;
-        let armed = outcome.pressure == MemoryPressure::Warning
-            && outcome.prev_pressure != outcome.pressure;
-        if purge || armed {
-            release_shared_pools();
-        }
-        if purge {
-            self.tasks
-                .spawn_blocking(concord_platform::release_free_memory);
-        }
+        let release = if outcome.trigger.is_some() {
+            Release::Caches
+        } else if outcome.idle_release {
+            Release::Pools
+        } else {
+            Release::Nothing
+        };
+        self.pressure
+            .write_watchdog_locked(levels, outcome.pressure, release);
     }
 }
 
@@ -61,5 +59,12 @@ impl Engine {
 
     pub fn set_pressure(&self, level: i32) {
         self.memory.set_host_level(level);
+    }
+
+    /// Whether the process is where the watchdog closes every connection of a host with a budget.
+    pub fn is_out_of_memory(&self) -> bool {
+        let used = concord_platform::process_memory_footprint();
+        let budget = self.memory.pressure().budget();
+        budget.is_some_and(|budget| used.is_some_and(|used| used >= budget.lines().trigger))
     }
 }

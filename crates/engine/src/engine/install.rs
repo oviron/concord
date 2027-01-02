@@ -1,6 +1,7 @@
 //! A setup's commit. Each stage takes the one before it, config guard included, and `save` is
 //! the last that can fail: once what a config is accepted as is saved, it goes in force.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use concord_common::sync::lock;
@@ -27,6 +28,8 @@ pub(super) struct Prepared {
     pub(super) options: CoreOptions,
     pub(super) selections: Arc<SelectionStore>,
     pub(super) built: Built,
+    /// The TCP ports its own listeners hold.
+    pub(super) own_ports: BTreeSet<u16>,
     pub(super) mitm: PreparedApply,
     pub(super) save: Save,
     /// A replay's hold on the target, taken before it read the header it installs.
@@ -82,12 +85,12 @@ impl Prepared {
     async fn steps(&mut self, engine: &Engine) -> Result<Steps, Failure> {
         let applied = &self.built.applied;
         let mesh = engine
-            .plan_mesh_for_setup(applied)
+            .plan_mesh_for_setup(applied, std::mem::take(&mut self.own_ports))
             .await
             .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
         let memory = &engine.memory;
-        let watchdog =
-            memory.prepare(memory.wanted(engine.is_running(), &self.options, &applied.general));
+        let config = memory.wanted(&self.options, &applied.general);
+        let watchdog = memory.prepare(config, engine.is_running());
         let accepted = match self.held.take() {
             Some(held) => held,
             None => engine.config.target.clone().lock_owned().await,

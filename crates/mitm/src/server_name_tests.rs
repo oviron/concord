@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use concord_common::intercept::{FlowName, InterceptFlow, Offer};
+use concord_common::intercept::{FlowName, InterceptFlow, ModuleName, Offer};
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, InboundKind};
 use concord_test_support::eventually;
@@ -154,6 +154,21 @@ async fn a_silent_client_is_handed_back_after_300_ms_and_its_server_may_speak_fi
     }
 }
 
+#[tokio::test]
+async fn a_client_already_waited_for_is_handed_back_at_once() {
+    let (_server, rig) = rig(decrypting(json!({}))).await;
+    tokio::time::pause();
+    for name in ["alias.test", "example.test"] {
+        let mut flow = flow(name, 443);
+        flow.module_name = ModuleName::Missing;
+        let started = Instant::now();
+        let (_near, offer) = offer_on(rig.mitm.interceptor(), flow);
+        assert!(matches!(offer.await.unwrap(), Offer::Silent { .. }));
+        let held = started.elapsed();
+        assert!(held <= Duration::from_millis(5), "{name}: {held:?}");
+    }
+}
+
 /// The client's end and the engine's of a connection to `dialed` that was found silent.
 async fn found_silent(rig: &Rig, dialed: &str) -> (tokio::io::DuplexStream, BoxStream) {
     let (near, offer) = offer_on(rig.mitm.interceptor(), flow(dialed, 443));
@@ -214,6 +229,26 @@ async fn a_server_that_speaks_first_is_logged_once_for_its_host() {
 }
 
 #[tokio::test]
+async fn connections_without_a_name_share_one_line_for_each_reason() {
+    let said = Diagnostics::default();
+    let _guard = tracing::subscriber::set_default(said.clone());
+    let server = start_server(true, &["http/1.1"], api_or_echo()).await;
+    let rig = rig_without_ca(&server, None);
+    let lines = || {
+        for host in 1..=3 {
+            let flow = flow(&format!("203.0.113.{host}"), 443);
+            assert!(!rig.mitm.engine().unwrap().core.match_tcp(&flow));
+        }
+        let said = said.text();
+        said.matches("an address alone is not decrypted").count()
+    };
+    rig.config(decrypting(json!({"decrypt-tls": false}))).await;
+    assert_eq!(lines(), 0);
+    rig.config(decrypting(json!({}))).await;
+    assert_eq!(lines(), 1, "there is no CA");
+}
+
+#[tokio::test]
 async fn a_connection_no_server_name_could_list_is_not_held() {
     let (server, rig) = rig(decrypting(json!({}))).await;
     assert_eq!(held(&rig, flow("alias.test", 8443)).await, Duration::ZERO);
@@ -270,6 +305,8 @@ async fn quic_is_dropped_by_either_name_unless_one_is_left_out() {
     let by_address = flow_of(InboundKind::Tun, Address::new("203.0.113.9", 443));
     let mut address_sniffed = by_address.clone();
     address_sniffed.name.sniff("example.test");
+    let mut other_port = flow("other.test", 8443);
+    other_port.name.sniff("example.test");
     for (flow, reads, drops) in [
         (flow("other.test", 443), true, false),
         (sniffed("other.test", "example.test"), false, true),
@@ -279,6 +316,7 @@ async fn quic_is_dropped_by_either_name_unless_one_is_left_out() {
         (by_address, true, false),
         (address_sniffed, false, true),
         (flow("other.test", 8443), false, false),
+        (other_port, false, true),
     ] {
         let decided = (quic.reads_quic_name(&flow), quic.drop_quic(&flow));
         assert_eq!(decided, (reads, drops), "{:?}:{}", flow.name, flow.port);

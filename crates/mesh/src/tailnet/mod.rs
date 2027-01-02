@@ -11,14 +11,19 @@ use std::sync::Arc;
 use concord_common::mesh::MeshState;
 use concord_config::mesh::TailscaleMesh;
 use concord_platform::HomeDir;
-use concord_tailscale::{BackendState, Digest, NodeConfig, Secret};
+use concord_tailscale::{BackendState, Digest, HttpsAccess, NodeConfig, Secret};
 
 pub(crate) use env::NodeEnv;
 pub(crate) use node::{Sink, TailnetNode, Wanted, listen_peerapi};
 pub(crate) use snapshot::{Snapshot, Tailnet};
 
 /// The environment variables Go's tsnet falls back to are the node's to read.
-pub(crate) fn node_config(ts: &TailscaleMesh, state_dir: &Path, home: Arc<HomeDir>) -> NodeConfig {
+pub(crate) fn node_config(
+    ts: &TailscaleMesh,
+    state_dir: &Path,
+    home: Arc<HomeDir>,
+    https: HttpsAccess,
+) -> NodeConfig {
     NodeConfig {
         hostname: device_name(&ts.hostname),
         auth_key: Secret::new(ts.auth_key.clone()),
@@ -29,6 +34,7 @@ pub(crate) fn node_config(ts: &TailscaleMesh, state_dir: &Path, home: Arc<HomeDi
         accept_routes: ts.accept_routes,
         exit_node: ts.exit_node.clone(),
         exit_node_allow_lan_access: ts.exit_node_allow_lan_access,
+        https,
     }
 }
 
@@ -68,7 +74,7 @@ mod tests {
         };
         let home = Arc::new(HomeDir::new(std::env::temp_dir()));
         let dir = std::env::temp_dir().join("tailscale");
-        let config = node_config(&ts, &dir, home);
+        let config = node_config(&ts, &dir, home, HttpsAccess::default());
         assert_eq!(config.hostname, "laptop");
         assert_eq!(config.auth_key.expose(), "tskey-auth-k");
         assert_eq!(config.control_url, "https://hs.test");

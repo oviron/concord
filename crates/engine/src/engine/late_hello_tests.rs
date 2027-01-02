@@ -357,7 +357,13 @@ async fn a_client_whose_server_name_the_rules_reject_is_not_relayed_by_its_addre
             } else {
                 rig.open(ADDRESS)
             };
-            assert!(rig.shake(client, LISTED).await.is_none());
+            // REJECT-DROP leaves the handshake hanging.
+            tokio::select! {
+                shaken = rig.shake(client, LISTED) => assert!(shaken.is_none()),
+                routed = eventually(|| !lock(&rig.opened.0).is_empty()) => {
+                    assert!(routed, "{reject}: nothing was listed");
+                }
+            }
             let heard = lock(&rig.heard).clone();
             let opened = lock(&rig.opened.0).clone();
             let by = format!("{LISTED} {reject}");

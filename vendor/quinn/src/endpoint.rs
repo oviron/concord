@@ -374,7 +374,12 @@ impl Future for EndpointDriver {
         }
 
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx)?;
+        keep_going |= match endpoint.drive_recv(cx) {
+            Ok(received) => received,
+            // Concord: a closed endpoint only drains, so the end of its socket is no failure.
+            Err(_) if endpoint.recv_state.connections.close.is_some() => return Poll::Ready(Ok(())),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {

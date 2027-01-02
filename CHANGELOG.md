@@ -71,12 +71,11 @@
   which could not reach the Internet. In global mode with `TAILSCALE` selected, clearing the exit node now sends
   traffic `DIRECT`, where connections outside the tailnet were refused before; setting one again brings the selection
   back. Rules and groups that name `TAILSCALE` are not affected.
-- `core.setPressure` has two levels instead of three. `1` stops scripts as before, and now also releases caches. `2` now
-  does what `3` did: new connections are not decrypted, so MITM rules do not act on them. Before, it left out body
-  rewrites and captured bodies, and let go of compiled patterns, but still decrypted new connections. `3` is still
-  accepted and taken as `2`.
-- When the memory watchdog of `memory-limit` arms, two margins below the limit, only scripts stop. Body rewrites and
-  captured bodies stopped there too, and now go on until it triggers.
+- `core.setPressure` has two levels instead of three, and neither stops anything any more. `1` releases caches. `2` also
+  closes decrypted connections that had no request for 10 seconds. Scripts, body rewrites, captures and decryption go
+  on at both. `3` is still accepted and taken as `2`.
+- Scripts, body rewrites and captured bodies no longer stop when the memory watchdog of `memory-limit` arms, two margins
+  below the limit. Only caches are released there.
 - A node that Concord cannot run, of a type it does not know, or written wrong in a way mihomo only meets when it
   connects, now stays in its groups as unavailable. Everything sent through it fails with the reason. It was taken out
   of its groups before, and traffic could go direct instead.
@@ -84,6 +83,15 @@
   `fingerprint` on a Hysteria 2 node, a `mieru` listener without users or an unknown `tun.stack`. Before, the node or
   listener was left out, or the value ignored. `docs/compatibility.md` lists them.
 - `dns.query` fails with the kind `timeout` instead of `internal` when the query ran out of time.
+- A REALITY node that leaves out `support-x25519mlkem768` now offers the post-quantum key share with the `chrome`,
+  `firefox` and `safari` fingerprints, as Xray and sing-box do. Xray servers from 26.9.9 on refuse a client without it.
+  If a node on an old server stops connecting, set `support-x25519mlkem768: false` in its `reality-opts`.
+- Sniffing waits at most 1 second for a TCP client, and never on ports 25, 110, 143, 465, 587, 993 and 995, even if the
+  profile lists them.
+- A Loon script with no timeout of its own may run for 20 seconds on a request or response, a Quantumult X one for 10,
+  and a task of either for 300. Most had 5 before.
+- Android hosts pass `concord_start` an `on_thread_stop` after `on_thread_start`. It runs on each runtime thread before
+  the thread ends, and may be null.
 
 ### Features
 
@@ -115,7 +123,7 @@
 - `masque` nodes with `protocol: connect-ip` connect to a server of standard CONNECT-IP (RFC 9484), and `masque`
   listeners serve it, over HTTP/3, HTTP/2 and HTTP/1.1.
 - `docs/config.yaml` shows every key Concord reads, with its default and what it does.
-- When a limit, memory pressure or a timeout leaves a script or body rewrite undone, the log names it and gives the
+- When a limit, too little memory or a timeout leaves a script or body rewrite undone, the log names it and gives the
   reason, and the capture lists it as `skipped`.
 - Gost relay nodes can use WebSocket with `ws` and `ws-opts`.
 - XHTTP nodes accept `max-receive-buffer-per-stream`, which `download-settings` can override.
@@ -167,6 +175,28 @@
 - `proxy.list` and `/proxies` give the reason a node cannot work in `unavailable`.
 - `dns.query` names the response code and the record types beside their numbers, and `dns.watch` marks a query that
   ran out of time with `timedOut`.
+- `PROTOCOL` rules match what a connection carries, told by its first bytes: `HTTP`, `HTTPS`, `QUIC`, `STUN`, `TCP` and
+  `UDP`, and `DOH`, `DOH3`, `DOQ`, `DOT` and `DNS` for Concord's own DNS queries. Profiles and modules can use them.
+- `permissions` under a module of `mitm.modules` can deny it requests of its own, stored data, notifications, and
+  sending a request to another host.
+- Domain rules of modules also match connections made to a bare IP address, whether or not sniffing is on.
+- Modules can set the DNS servers for direct connections, for nodes and for fallback, with `direct-dns-server`,
+  `proxy-dns-server` and `fallback-dns-server` in `[General]`.
+- Surge rules and `- reject` rewrites in a Quantumult X snippet take effect, and so do Quantumult X header edits in a
+  Surge module. A Loon rewrite can have a JSON object as its value.
+- A script option, DNS server, host address or protected header that cannot be read is left out of its module line with
+  the reason, and the rest of the line applies.
+- With `log-level: debug`, every DNS query is logged with its type, answer, upstream and time, and whether it came from
+  the cache.
+- On iOS, large domain and IP rule sets and the rules of modules take less memory.
+- The iOS packet tunnel moves data faster, and no longer drops packets when its queue is full.
+- Decrypted requests, DNS answers from the cache and rule lookups take less CPU.
+- A host can have the built-in Tailscale node serve a local port by HTTPS on the tailnet with `mesh.setHttps`. The
+  certificate comes from Let's Encrypt and renews itself, and `mesh.status` tells its state in `https`.
+- Hosts can set `countersOnly` in `connection.watch` to get each connection's id and traffic without the rest, `history`
+  in `proxy.states` to get only the latest results, and `url` in `geo.update` to fetch from another link once.
+- iOS hosts can ask `concord_memory_short` whether the core is about to close its connections for want of memory, to let
+  go of what they hold themselves.
 
 ### Fixes
 
@@ -268,11 +298,11 @@
 - An HTTP message whose `Connection` header names thousands of headers no longer takes long to forward.
 - REALITY and JLS listeners no longer drop a connection when part of its first data arrives with the end of the
   handshake.
-- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 45 MiB, where the connections are closed. They
+- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 46 MiB, where the connections are closed. They
   stopped at 38 MiB, sooner for a large body, and for a minute after any memory warning of the system.
 - In an iOS Packet Tunnel, a burst of plain HTTP connections no longer keeps every new connection from being decrypted.
-  Up to 256 are decrypted at once instead of 48, and new ones are passed on undecrypted only from 40 MiB in use, until
-  it falls below.
+  Up to 256 are decrypted at once instead of 48. From 42 MiB in use, a new one waits up to about 2 seconds for memory and
+  is then decrypted all the same.
 - In an iOS Packet Tunnel, a decrypted connection whose client reads slowly holds much less memory. Its HTTP/1.1 buffers
   are 64 KiB instead of about 400, so a message whose header does not fit can now fail; its HTTP/2 connections take
   32 requests at once instead of 200.
@@ -324,6 +354,27 @@
 - After every connection is closed, a SOCKS5 client whose connection was still being set up is no longer told that it
   succeeded.
 - On Windows, an `external-ui` path that runs through a file is refused, as on other systems.
+- `REJECT-DROP` keeps a TCP connection hanging for up to 60 seconds. It was cut off at once when the client spoke first,
+  so apps tried again in a loop.
+- Closing TUN on macOS with a long `route-exclude-address` list no longer times out or cuts the network.
+- TUN takes IPv6 only while the device has a global IPv6 address. On a network with IPv4 alone, apps could connect over
+  IPv6 and fail.
+- On Linux, TUN starts on a persistent device that has a single queue, and a second time on one that kept its IPv6
+  address. With several queues, ICMP errors about a TCP connection reach it.
+- A connection that stays silent no longer keeps the next one to the same address from being sniffed for 10 minutes.
+- On Windows, Hysteria2 and other QUIC nodes no longer fill the log with `sendmsg error` warnings, and a `mieru` UDP
+  listener and EasyTier's hole punching go on after a packet that is too long.
+- XHTTP over HTTP/1.1 keeps at most two idle connections, for up to 300 seconds, and none that expired while the device
+  slept is used again.
+- When a key is written in two spellings, the exact one counts, as in mihomo. A profile could choose where its providers
+  are saved by writing `Path` beside the `path` a host sets.
+- `URL-REGEX` and `USER-AGENT` rules work with commas in their pattern in a module too, and keep the spaces around them
+  inside `AND`, `OR`, `NOT` and `SUB-RULE`.
+- MITM rewrites and scripts apply to plain HTTP requests with any method, such as WebDAV's `PROPFIND`.
+- `auto-quic-block` also covers hosts that MITM decrypts on ports other than 443.
+- The log says why HTTPS connections to a bare IP address are not decrypted.
+- A remote file that a Loon plugin answers with is sent with the content type the plugin names.
+- A REALITY listener whose `dest` has no port is left out with a warning.
 
 ## 0.1.1
 

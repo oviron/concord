@@ -32,8 +32,14 @@ pub trait SessionTunnel<R = IpAddr>: Send + Sync + 'static {
         addr.into()
     }
 
+    /// Asked when a flow joins a session that is already open.
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
         Ok(target)
+    }
+
+    /// Asked for every datagram, whose target was let through when its flow or session opened.
+    fn keep_udp(&self, target: UdpTarget) -> io::Result<()> {
+        self.admit_udp(target).map(drop)
     }
 }
 
@@ -124,7 +130,7 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> StackSession<T, R> {
         if self.broken() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.tunnel.admit_udp(target)?;
+        self.tunnel.keep_udp(target)?;
         self.port.poll_send_with(cx, ticket, payload, target.addr)
     }
 }

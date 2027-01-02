@@ -758,6 +758,17 @@
       }
     },
     {
+      "name": "mesh.setHttps",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/MeshSetHttpsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "mesh.ping",
       "kind": "unary",
       "exec": "concurrent",
@@ -2204,7 +2215,7 @@
             "string",
             "null"
           ],
-          "description": "The fingerprint of the CA the host has just found the device trusting, empty when it\ntrusts none. While the profile pins a `ca-fingerprint`, TLS is decrypted only when\nthis agrees with it. Absent leaves the profile's choice alone."
+          "description": "The fingerprint of the CA the host has just found the device trusting, empty when it\ntrusts none. TLS is decrypted only under this CA, also where the profile pins no\n`ca-fingerprint`. Absent leaves the profile's choice alone."
         },
         "memoryWatchdog": {
           "type": [
@@ -2379,7 +2390,7 @@
           "description": "As `Options.mitmTrustedCa`."
         }
       },
-      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed, the loopback credential cleared and no CA\ntrusted, whatever an earlier apply or replay gave. The controller's address and origins are\nfor a host that has saved nothing yet and starts from its legacy setup; a saved apply\nkeeps its own."
+      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed and the loopback credential cleared, whatever an\nearlier apply or replay gave. The controller's address and origins are for a host that has\nsaved nothing yet and starts from its legacy setup; a saved apply keeps its own."
     },
     "LegacySetup": {
       "type": "object",
@@ -3389,6 +3400,15 @@
             "type": "string"
           },
           "description": "Absent lists every name `proxy.groups` lists; unknown names are left out."
+        },
+        "history": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "At most this many of the latest results in each history. Absent sends them all."
         }
       }
     },
@@ -4202,6 +4222,7 @@
         "source",
         "inbound",
         "http",
+        "opening",
         "script"
       ]
     },
@@ -4318,6 +4339,13 @@
       "properties": {
         "type": {
           "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Fetches this update from here; empty or absent takes the `geox-url` link in force, which\nstays as it is either way."
         }
       },
       "required": [
@@ -4537,6 +4565,10 @@
           ],
           "description": "Send the running `counters` in the deltas. Default true; a client\nthat shows no traffic figures turns them off and the stream carries\nonly opens and closes, each close still with its final totals."
         },
+        "countersOnly": {
+          "type": "boolean",
+          "description": "Send no connection whole, for a client that has them from another\nwatch: `counters` then also has the totals of the snapshot's\nconnections and of each newly opened one, and the deltas have only\n`counters` and `closed`. Overrides `counters`."
+        },
         "limit": {
           "type": [
             "integer",
@@ -4584,6 +4616,13 @@
           "items": {
             "$ref": "#/$defs/ConnectionInfo"
           }
+        },
+        "counters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConnectionCounter"
+          },
+          "description": "In place of `connections` when the subscription asked for `countersOnly`."
         },
         "more": {
           "type": [
@@ -5003,40 +5042,6 @@
       ],
       "description": "When each step of setting the connection up happened, in microseconds after `accepted`.\nA step the connection did not take is absent; all are fixed by the time it is opened."
     },
-    "ConnectionDelta": {
-      "type": "object",
-      "properties": {
-        "opened": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ConnectionInfo"
-          }
-        },
-        "closed": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          }
-        },
-        "counters": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ConnectionCounter"
-          },
-          "description": "Totals since each connection opened. Every id in `closed` has an\nentry here with its final totals, whether or not the subscription\nasked for `counters`; the others are only sent when it did, for the\nconnections whose traffic moved."
-        },
-        "ended": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ConnectionEnd"
-          },
-          "description": "Every id in `closed` has an entry here with why it ended."
-        }
-      },
-      "description": "An `opened` entry that a client already has is a repeat and replaces it.\nA connection that opened and closed between two batches is in both lists,\nso apply `opened` first, then `counters` and `ended`, then `closed`."
-    },
     "ConnectionCounter": {
       "type": "object",
       "properties": {
@@ -5061,6 +5066,40 @@
         "upload",
         "download"
       ]
+    },
+    "ConnectionDelta": {
+      "type": "object",
+      "properties": {
+        "opened": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConnectionInfo"
+          }
+        },
+        "closed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "counters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConnectionCounter"
+          },
+          "description": "Totals since each connection opened. Every id in `closed` has an\nentry here with its final totals, whether or not the subscription\nasked for `counters`; the others are only sent when it did, for the\nconnections whose traffic moved and, with `countersOnly`, for each\nnewly opened one."
+        },
+        "ended": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConnectionEnd"
+          },
+          "description": "Every id in `closed` has an entry here with why it ended, unless the\nsubscription asked for `countersOnly`."
+        }
+      },
+      "description": "An `opened` entry that a client already has is a repeat and replaces it.\nA connection that opened and closed between two batches is in both lists,\nso apply `opened` first, then `counters` and `ended`, then `closed`. With `countersOnly`\nit is in `counters` and `closed` alone."
     },
     "ConnectionEnd": {
       "type": "object",
@@ -6025,6 +6064,9 @@
           "items": {
             "$ref": "#/$defs/MeshPeer"
           }
+        },
+        "https": {
+          "$ref": "#/$defs/MeshHttps"
         }
       },
       "required": [
@@ -6033,7 +6075,8 @@
         "login",
         "name",
         "exitNode",
-        "peers"
+        "peers",
+        "https"
       ]
     },
     "MeshState": {
@@ -6204,6 +6247,55 @@
         "tx"
       ]
     },
+    "MeshHttps": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/MeshHttpsState"
+        },
+        "name": {
+          "type": "string"
+        },
+        "fault": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeshHttpsFault"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retryAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "MeshHttpsState": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "issuing",
+        "ready",
+        "failed"
+      ]
+    },
+    "MeshHttpsFault": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "rateLimited",
+        "unreachable",
+        "storage"
+      ]
+    },
     "MeshWatchParams": {
       "type": "object",
       "properties": {
@@ -6272,6 +6364,50 @@
         }
       ],
       "description": "What `mesh.login` signs in with."
+    },
+    "MeshSetHttpsParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "https": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeshHttpsPermit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "network"
+      ]
+    },
+    "MeshHttpsPermit": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "to": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "protected": {
+          "type": "boolean",
+          "description": "The core writes no key while this is false, see `docs/compatibility.md`."
+        }
+      },
+      "required": [
+        "name",
+        "to",
+        "protected"
+      ]
     },
     "MeshPingParams": {
       "type": "object",
@@ -7734,6 +7870,36 @@
           ]
         },
         "defaultNameserver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MitmListEdit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "directNameserver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MitmListEdit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proxyServerNameserver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MitmListEdit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fallback": {
           "anyOf": [
             {
               "$ref": "#/$defs/MitmListEdit"

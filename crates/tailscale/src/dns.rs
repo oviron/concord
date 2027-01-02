@@ -19,7 +19,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable as _, BinDecoder};
 use http::StatusCode;
 
-use crate::types::{DnsPlan, Env, Resolver, Upstream};
+use crate::types::{DeviceDns, DnsPlan, Env, Resolver, Upstream};
 
 const TTL: Duration = Duration::from_secs(5);
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
@@ -77,6 +77,29 @@ pub(crate) async fn resolve(
         id.copy_from_slice(asked);
     }
     Ok(reply)
+}
+
+/// The device's DNS servers are asked, for the tailnet's own know none of its names.
+pub(crate) async fn device_txt(
+    env: &dyn Env,
+    in_tailnet: InTailnet<'_>,
+    name: &str,
+) -> Option<Vec<String>> {
+    let DeviceDns::Servers(servers) = env.device_dns() else {
+        return None;
+    };
+    let mut message = Message::query();
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(name_of(name).ok()?, RecordType::TXT));
+    let query = message.to_vec().ok()?;
+    let asked = Question::read(&query)?;
+    let reply = asked.relay(servers, env, &query, in_tailnet).await.ok()?;
+    let answers = Message::from_vec(&reply).ok()?.answers;
+    let texts = answers.iter().filter_map(|record| match &record.data {
+        RData::TXT(txt) => Some(String::from_utf8_lossy(&txt.txt_data.concat()).into_owned()),
+        _ => None,
+    });
+    Some(texts.collect())
 }
 
 pub(crate) struct Question {

@@ -211,6 +211,7 @@ impl ConnPending {
 pub struct ConnSub {
     pending: Mutex<ConnPending>,
     counters: bool,
+    counters_only: bool,
     capacity: usize,
     /// Notified as `pending` becomes half full, while there is still room for what comes
     /// until it is read.
@@ -218,10 +219,11 @@ pub struct ConnSub {
 }
 
 impl ConnSub {
-    fn new(counters: bool, capacity: usize) -> Arc<Self> {
+    fn new(counters: bool, counters_only: bool, capacity: usize) -> Arc<Self> {
         Arc::new(ConnSub {
             pending: Mutex::default(),
             counters,
+            counters_only,
             capacity,
             due: Arc::default(),
         })
@@ -313,17 +315,27 @@ impl ConnSub {
             )
         };
         let ConnPending {
-            opened,
+            mut opened,
             closed,
             mut counters,
             dropped,
             ..
         } = taken;
         counters.extend(closed.iter().map(|(id, closed)| (*id, closed.totals)));
-        let mut ended: Vec<_> = closed
-            .iter()
-            .map(|(id, closed)| convert::connection_end(*id, &closed.end))
-            .collect();
+        let mut ended = Vec::new();
+        if self.counters_only {
+            for (id, record) in opened.drain() {
+                counters
+                    .entry(id)
+                    .or_insert_with(|| convert::connection_totals(&record));
+            }
+        } else {
+            ended.extend(
+                closed
+                    .iter()
+                    .map(|(id, closed)| convert::connection_end(*id, &closed.end)),
+            );
+        }
         ended.sort_unstable_by_key(|end| end.id);
         let mut closed: Vec<u64> = closed.into_keys().collect();
         closed.sort_unstable();
@@ -335,13 +347,7 @@ impl ConnSub {
             .collect::<Vec<_>>();
         let mut counters: Vec<_> = counters
             .into_iter()
-            .map(
-                |(id, (upload, download))| concord_proto::types::ConnectionCounter {
-                    id,
-                    upload,
-                    download,
-                },
-            )
+            .map(convert::connection_counter)
             .collect();
         counters.sort_unstable_by_key(|counter| counter.id);
         Poll::Ready(Some(Delivery::Event {
@@ -373,6 +379,10 @@ pub struct ConnStream {
 impl ConnStream {
     pub fn due(&self) -> Arc<Notify> {
         self.sub.due.clone()
+    }
+
+    pub(crate) fn counters_only(&self) -> bool {
+        self.sub.counters_only
     }
 
     pub(crate) fn list(&self, records: &[Arc<ConnRecord>]) {
@@ -525,7 +535,17 @@ impl EventBus {
     }
 
     pub fn watch_connections(&self, counters: bool) -> ConnStream {
-        let sub = ConnSub::new(counters, self.capacities.connections.get());
+        self.watch_conn(counters, false)
+    }
+
+    /// The same changes, with no connection whole.
+    pub(crate) fn watch_connection_counters(&self) -> ConnStream {
+        self.watch_conn(true, true)
+    }
+
+    fn watch_conn(&self, counters: bool, counters_only: bool) -> ConnStream {
+        let capacity = self.capacities.connections.get();
+        let sub = ConnSub::new(counters, counters_only, capacity);
         let membership = self.conn.join(&sub);
         let counter_interest = counters.then(|| {
             self.conn_counters.fetch_add(1, Ordering::SeqCst);
@@ -648,10 +668,7 @@ fn delay_event(result: concord_common::DelayResult) -> CoreEvent {
 impl EventBus {
     fn settled(&self, record: &ConnRecord, notify: impl Fn(&ConnSub, (u64, u64), &ConnEnd)) {
         if self.conn.active() {
-            let totals = (
-                record.upload.load(Ordering::Relaxed),
-                record.download.load(Ordering::Relaxed),
-            );
+            let totals = convert::connection_totals(record);
             let end = record.settle_end();
             self.conn.each(|sub| notify(sub, totals, end));
         }
@@ -1173,7 +1190,7 @@ mod tests {
             host: concord_engine::HostProfile::native(),
             platform: Arc::new(concord_platform::NativePlatform::new()),
         });
-        let mut watch = crate::watch::connections(&engine, &bus, false, None);
+        let mut watch = crate::watch::connections(&engine, bus.watch_connections(false), None);
         let short = come_and_go(&bus, 100);
         let Some(Delivery::Event { data, dropped }) = watch.events.next().await else {
             panic!("the queue was given up");

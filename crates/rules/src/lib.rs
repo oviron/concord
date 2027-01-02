@@ -26,8 +26,8 @@ pub use program::{
     CompileEnv, CompileError, Cond, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef, Step,
 };
 pub use ruleset::{
-    Behavior, CompileSetError, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetError,
-    RuleSetHandle, RuleSetStore, SetInfo, dump_mrs, inspect_rule_set,
+    Behavior, CompileSetError, FileBytes, FileForm, Format, GeoFault, ParsedRuleSet, RuleSet,
+    RuleSetError, RuleSetHandle, RuleSetStore, SetInfo, dump_mrs, inspect_rule_set,
 };
 pub use run::Run;
 pub use stats::RuleActivity;
@@ -38,5 +38,7 @@ mod bench;
 mod differential;
 #[cfg(test)]
 mod program_tests;
+#[cfg(test)]
+mod protocol_tests;
 #[cfg(test)]
 mod testkit;

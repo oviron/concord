@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use concord_test_support::tcp_pair;
 use rustls::pki_types::ServerName;
@@ -9,9 +9,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use super::support::{Ca, Sealer, key_pem_of, pem_of};
-use crate::TlsConn;
 use crate::policy::provider;
 use crate::server::{Certs, ClientAuth, ServerOptions, TlsServer};
+use crate::{TlsConn, TlsConnector, TlsOptions};
 
 fn server(ca: &Ca) -> TlsServer {
     let leaf = ca.leaf(&["node.test"]);
@@ -144,4 +144,36 @@ async fn a_failed_handshake_sends_its_alert() {
         (u8::from(rustls::ContentType::Alert), 2),
         "{answer:?}"
     );
+}
+
+#[tokio::test]
+async fn a_certificate_past_its_end_is_presented_to_nobody_until_the_next_takes_its_place() {
+    let ca = Ca::new();
+    let leaf = ca.leaf(&["node.test"]);
+    let (chain, key) = (pem_of(leaf.leaf_der()), key_pem_of(&leaf.key_der));
+    let until = |until| Certs::until(chain.as_bytes(), key.as_bytes(), until).unwrap();
+    let (past, later) = (
+        SystemTime::now(),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let certs = Arc::new(until(past));
+    let server = TlsServer::new(&ServerOptions {
+        certs: certs.clone(),
+        client_auth: ClientAuth::None,
+        client_ca_pem: None,
+        alpn: Vec::new(),
+    })
+    .unwrap();
+    let is_served = async || {
+        let connector = TlsConnector::new(TlsOptions::default(), ca.trust()).unwrap();
+        let (client, far) = tcp_pair().await;
+        let connecting = connector.connect(Box::new(client), "node.test");
+        let (client, served) = tokio::join!(connecting, server.accept(far));
+        client.is_ok() && served.is_ok()
+    };
+    assert!(!certs.is_live());
+    assert!(!is_served().await);
+    certs.adopt(&until(later));
+    assert!(certs.is_live());
+    assert!(is_served().await);
 }

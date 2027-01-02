@@ -258,7 +258,11 @@ mod tests {
             assert_eq!(opened, [(dst, Some(Arc::from("alice")))], "{protocol:?}");
 
             let mut udp = client
-                .connect_udp(&Address::new("8.8.8.8", 53), &Default::default())
+                .request(
+                    MuxStreamKind::Udp,
+                    &Address::new("8.8.8.8", 53),
+                    &Default::default(),
+                )
                 .await
                 .unwrap();
             udp.write_all(&[0, 1, b'q']).await.unwrap();
@@ -283,7 +287,10 @@ mod tests {
             let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
             let client = client_of(cx, MuxServer::default(), options(protocol, false));
             let to = Address::new("8.8.8.8", 53);
-            let mut udp = client.connect_udp(&to, &Default::default()).await.unwrap();
+            let mut udp = client
+                .request(MuxStreamKind::Udp, &to, &Default::default())
+                .await
+                .unwrap();
             udp.write_all(&[0, 1, b'q']).await.unwrap();
             let mut packets = client
                 .listen_packet(None, &Default::default())

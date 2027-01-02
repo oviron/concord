@@ -288,15 +288,7 @@ impl Rig {
                 }
                 continue;
             }
-            let workloads: Vec<Workload> = self
-                .plan
-                .workloads
-                .iter()
-                .copied()
-                .filter(|w| w.per_case() && (!w.needs_udp() || case.spec.udp))
-                .filter(|w| !w.needs_mitm() || cases::is_mitm(case.spec))
-                .filter(|_| !self.plan.background.is_some_and(Workload::needs_udp) || case.spec.udp)
-                .collect();
+            let workloads = self.plan.workloads_of(case.spec);
             let shared: Vec<Workload> = workloads
                 .iter()
                 .copied()
@@ -405,10 +397,13 @@ impl Rig {
             .dir
             .join(format!("homes/{}-{}-{tag}", spec.name, case.name()));
         let _ = std::fs::remove_dir_all(&home);
+        let proxy = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mixed);
         let entry = if tun.is_some() {
             Entry::Tun
+        } else if cases::enters_by_http(case.spec) {
+            Entry::Http(proxy)
         } else {
-            Entry::Socks(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mixed))
+            Entry::Socks(proxy)
         };
         let mesh = cases::mesh_section(case).filter(|_| profile.is_none());
         let profile = profile.unwrap_or_else(|| {

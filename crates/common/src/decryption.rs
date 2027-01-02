@@ -11,7 +11,6 @@ pub enum Decryption {
 /// Why a connection to a host the section decrypts is not decrypted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Undecrypted {
-    Pressure,
     Untrusted,
     Sessions,
     Silent,
@@ -29,14 +28,8 @@ pub enum Undecrypted {
 }
 
 impl Undecrypted {
-    /// A limit of the engine's own, not something about the client or the server.
-    pub fn is_shortage(self) -> bool {
-        matches!(self, Undecrypted::Pressure | Undecrypted::Sessions)
-    }
-
     pub fn wire_name(self) -> &'static str {
         match self {
-            Undecrypted::Pressure => "pressure",
             Undecrypted::Untrusted => "untrusted",
             Undecrypted::Sessions => "sessions",
             Undecrypted::Silent => "silent",
@@ -58,7 +51,6 @@ impl Undecrypted {
 impl fmt::Display for Undecrypted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Undecrypted::Pressure => "memory is short",
             Undecrypted::Untrusted => "there is no CA in use that the device trusts",
             Undecrypted::Sessions => "as many connections as allowed are decrypted already",
             Undecrypted::Silent => "its client did not begin in time",

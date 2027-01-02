@@ -226,7 +226,7 @@ proxy-groups:
     assert_eq!(view_names, expected);
 
     let _ = crate::group::take_listing_calls();
-    let states = rig.out.node_states(None);
+    let states = rig.out.node_states(None, usize::MAX);
     assert_eq!(crate::group::take_listing_calls(), 0);
     let state_names: Vec<&str> = states.iter().map(|state| state.name.as_ref()).collect();
     assert_eq!(state_names, expected);
@@ -242,12 +242,15 @@ proxy-groups:
     assert_eq!(udp_of("gone"), Some(true));
     assert_eq!(udp_of("nested_gone"), Some(true));
 
-    let targeted = rig.out.node_states(Some(&[
-        "b".to_string(),
-        "unknown".to_string(),
-        "b".to_string(),
-        "nested".to_string(),
-    ]));
+    let targeted = rig.out.node_states(
+        Some(&[
+            "b".to_string(),
+            "unknown".to_string(),
+            "b".to_string(),
+            "nested".to_string(),
+        ]),
+        usize::MAX,
+    );
     let targeted_names: Vec<&str> = targeted.iter().map(|state| state.name.as_ref()).collect();
     assert_eq!(targeted_names, ["b", "b", "nested"]);
 }
@@ -287,7 +290,7 @@ proxy-groups:
 
     let _ = crate::group::take_listing_calls();
     let _ = crate::group::take_url_test_scans();
-    let states = rig.out.node_states(None);
+    let states = rig.out.node_states(None, usize::MAX);
     assert_eq!(crate::group::take_listing_calls(), 0);
     assert_eq!(crate::group::take_url_test_scans(), 1);
     assert!(

@@ -1,5 +1,6 @@
 mod bytecode;
 mod fetch;
+mod program;
 mod run;
 mod store;
 
@@ -13,6 +14,7 @@ use concord_platform::HomeDir;
 use crate::script::{
     CompileError, Grant, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult, ScriptRuntime,
 };
+use program::Compiled;
 pub(crate) use store::MAX_SIZE as MAX_STORE;
 use store::Store;
 
@@ -34,12 +36,14 @@ fn quantumult_only(source: &str) -> bool {
 
 pub struct QuickJs {
     store: Arc<Store>,
+    spill: Option<Arc<HomeDir>>,
 }
 
 impl QuickJs {
     /// `store` is the most `$persistentStore` holds, in bytes.
-    pub fn new(home: Arc<HomeDir>, store: usize) -> Arc<QuickJs> {
+    pub fn new(home: Arc<HomeDir>, store: usize, spills: bool) -> Arc<QuickJs> {
         Arc::new(QuickJs {
+            spill: spills.then(|| home.clone()),
             store: Store::new(home, store),
         })
     }
@@ -48,26 +52,38 @@ impl QuickJs {
         self.store.flush();
     }
 
-    /// The caller holds [COMPILING].
-    fn program(
-        &self,
-        source: &[u8],
-        memory_limit: usize,
-    ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
-        let text = std::str::from_utf8(source).map_err(|err| CompileError(err.to_string()))?;
-        let bytecode =
-            bytecode::compile_script(text, memory_limit).map_err(|err| CompileError(err.into()))?;
-        Ok(Arc::new(Program {
-            compiled: Arc::new(run::Compiled {
-                bytecode,
-                quantumult: quantumult_only(text),
-            }),
+    /// May write a file, so the caller has released [COMPILING].
+    fn program(&self, compiled: Compiled) -> Arc<dyn ScriptProgram> {
+        let compiled = match &self.spill {
+            Some(home) => compiled.spilled(home),
+            None => compiled,
+        };
+        Arc::new(Program {
+            compiled: Arc::new(compiled),
             store: self.store.clone(),
-        }))
+        })
     }
 }
 
-fn compile_on_threads<S: Sync, R: Send>(sources: &[S], compile: impl Fn(&S) -> R + Sync) -> Vec<R> {
+fn compile(source: &[u8], memory_limit: usize) -> Result<Compiled, CompileError> {
+    let text = std::str::from_utf8(source).map_err(|err| CompileError(err.to_string()))?;
+    let bytecode =
+        bytecode::compile_script(text, memory_limit).map_err(|err| CompileError(err.into()))?;
+    Ok(Compiled::new(bytecode, quantumult_only(text)))
+}
+
+fn compile_threads(memory_limit: usize, left: Option<u64>) -> usize {
+    left.map_or(COMPILE_THREADS, |left| {
+        let fit = left / (memory_limit as u64).max(1);
+        usize::try_from(fit).map_or(COMPILE_THREADS, |fit| fit.clamp(1, COMPILE_THREADS))
+    })
+}
+
+fn compile_on_threads<S: Sync, R: Send>(
+    threads: usize,
+    sources: &[S],
+    compile: impl Fn(&S) -> R + Sync,
+) -> Vec<R> {
     let _one_load = lock(&COMPILING);
     let next = AtomicUsize::new(0);
     let work = || {
@@ -78,7 +94,7 @@ fn compile_on_threads<S: Sync, R: Send>(sources: &[S], compile: impl Fn(&S) -> R
         .collect::<Vec<_>>()
     };
     let mut done = std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..COMPILE_THREADS.min(sources.len()))
+        let helpers: Vec<_> = (1..threads.min(sources.len()))
             .filter_map(|_| {
                 std::thread::Builder::new()
                     .name("mitm-compile".into())
@@ -106,21 +122,31 @@ impl ScriptRuntime for QuickJs {
         source: &[u8],
         memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
-        let _one_load = lock(&COMPILING);
-        self.program(source, memory_limit)
+        let compiled = {
+            let _one_load = lock(&COMPILING);
+            compile(source, memory_limit)?
+        };
+        Ok(self.program(compiled))
     }
 
     fn compile_all(
         &self,
         sources: &[(&str, &[u8])],
         memory_limit: usize,
+        left: Option<u64>,
     ) -> Vec<Result<Arc<dyn ScriptProgram>, CompileError>> {
-        compile_on_threads(sources, |(_, source)| self.program(source, memory_limit))
+        let threads = compile_threads(memory_limit, left);
+        compile_on_threads(threads, sources, |(_, source)| {
+            compile(source, memory_limit)
+        })
+        .into_iter()
+        .map(|compiled| Ok(self.program(compiled?)))
+        .collect()
     }
 }
 
 struct Program {
-    compiled: Arc<run::Compiled>,
+    compiled: Arc<Compiled>,
     store: Arc<Store>,
 }
 

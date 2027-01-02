@@ -9,8 +9,7 @@ use std::task::Waker;
 
 use concord_common::sync::lock;
 use futures_util::task::AtomicWaker;
-
-use super::udp::FxBuild;
+use rustc_hash::FxBuildHasher;
 
 const INBOX_LIMIT: usize = 512;
 
@@ -41,7 +40,7 @@ struct Entry {
 }
 
 struct Owners {
-    flows: HashMap<Key, Entry, FxBuild>,
+    flows: HashMap<Key, Entry, FxBuildHasher>,
     next: u64,
     cursor: usize,
 }

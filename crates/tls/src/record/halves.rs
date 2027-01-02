@@ -26,10 +26,6 @@ impl TlsRead {
         self.io.at_record_boundary() && self.recv.at_boundary()
     }
 
-    pub fn has_pending_plaintext(&self) -> bool {
-        self.recv.has_plaintext()
-    }
-
     pub fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
         self.recv.drain_plaintext(out);
     }

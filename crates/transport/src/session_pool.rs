@@ -51,7 +51,7 @@ pub struct SessionPool<S: ?Sized> {
     pub(crate) sessions: IdleSet<S>,
     dialing: Vec<Dialing<S>>,
     pub(crate) dials: u64,
-    resets: Resets,
+    pub(crate) resets: Resets,
 }
 
 impl<S: ?Sized> Default for SessionPool<S> {

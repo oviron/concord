@@ -15,6 +15,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use ts_keys::{DiscoPublicKey, NodeKeyPair, NodePublicKey};
 
+use crate::control::HttpsAccess;
 use crate::digest::Digest;
 use crate::wire::Prefix;
 
@@ -56,6 +57,7 @@ pub struct NodeConfig {
     pub accept_routes: bool,
     pub exit_node: String,
     pub exit_node_allow_lan_access: bool,
+    pub https: HttpsAccess,
 }
 
 #[async_trait]
@@ -160,6 +162,7 @@ pub(crate) struct Netmap {
     pub(crate) rules: Vec<Rule>,
     pub(crate) dns: DnsPlan,
     pub(crate) withheld: Vec<String>,
+    pub(crate) cert_name: Option<Arc<str>>,
     pub(crate) relays: Arc<RelayMap>,
     pub(crate) silent: bool,
     pub(crate) transport: Transport,
@@ -286,17 +289,25 @@ pub(crate) struct Region {
     pub(crate) nodes: Vec<RelayNode>,
 }
 
+impl Region {
+    pub(crate) fn can_be_home(&self) -> bool {
+        !self.no_measure_no_home && self.nodes.iter().any(|node| !node.stun_only)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RelayNode {
     pub(crate) name: String,
     pub(crate) host: String,
-    /// The name to verify, or `sha256-raw:` and the certificate's digest.
+    /// The name to verify, or `sha256-raw:` and the certificate's digest. Empty stands for `host`.
     pub(crate) cert_name: String,
     pub(crate) v4: Option<Ipv4Addr>,
     pub(crate) v6: Option<Ipv6Addr>,
     pub(crate) stun_port: Option<u16>,
     pub(crate) stun_only: bool,
     pub(crate) port: u16,
+    /// Any certificate will do, unless `cert_name` asks for another than the host's own.
+    pub(crate) insecure: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

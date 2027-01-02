@@ -12,10 +12,12 @@ use sha2::{Digest, Sha256};
 
 use super::module::{
     Environment, ListEdit, ModuleDef, ModuleInput, ModuleLimit, NetworkDef, Policy, RuleSetDef,
-    RuleSetSource, is_url, read_module,
+    RuleSetSource, is_url, merged_edits, read_module,
 };
 use super::text::shown_start;
-use super::{BodyActionDef, MapLocalBody, MitmDef, MitmLine, MitmSection, Read, ScriptKind};
+use super::{
+    BodyActionDef, MapLocalBody, MitmDef, MitmLine, MitmSection, Read, ScriptKind, null_default,
+};
 use crate::hosts::HostsConfig;
 use crate::raw::RawConfig;
 use crate::rule::{EXTENDED_MATCHING, REQUIRES_RESOLVE, RuleLines};
@@ -75,6 +77,54 @@ pub struct Unreadable(pub String);
 /// By name, the text of each module the section names by `path`, as the engine read it.
 pub type ModuleTexts = BTreeMap<String, Result<String, Unreadable>>;
 
+/// What the user lets a module do, all of it unless the section says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct ModulePermissions {
+    pub network: bool,
+    /// It sends a request to another host than the one it was for.
+    pub destination: bool,
+    pub storage: bool,
+    pub notification: bool,
+}
+
+impl Default for ModulePermissions {
+    fn default() -> ModulePermissions {
+        ModulePermissions {
+            network: true,
+            destination: true,
+            storage: true,
+            notification: true,
+        }
+    }
+}
+
+impl ModulePermissions {
+    fn is_full(&self) -> bool {
+        *self == ModulePermissions::default()
+    }
+
+    fn restrict(self, def: &mut ModuleDef) {
+        if !self.destination {
+            def.network.hosts.clear();
+            def.network.nameserver_policy.clear();
+            for rewrite in &mut def.lists.url_rewrite {
+                if let Ok(rewrite) = &mut rewrite.def {
+                    rewrite.same_host = true;
+                }
+            }
+            def.lists
+                .script
+                .retain(|line| !matches!(&line.def, Ok(script) if script.kind == ScriptKind::Dns));
+        }
+        for script in &mut def.lists.script {
+            if let Ok(script) = &mut script.def {
+                script.permissions = self;
+            }
+        }
+    }
+}
+
 /// A module the host has installed, as the section names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
@@ -97,6 +147,11 @@ pub struct ModuleSpec {
     /// Sent for its remote files in place of `global-ua`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "ModulePermissions::is_full"
+    )]
+    pub permissions: ModulePermissions,
     /// Off, it is read so that the files it reads are kept, and takes no effect.
     pub enabled: bool,
 }
@@ -110,6 +165,7 @@ impl Default for ModuleSpec {
             arguments: BTreeMap::new(),
             attachments: BTreeMap::new(),
             user_agent: None,
+            permissions: ModulePermissions::default(),
             enabled: true,
         }
     }
@@ -207,9 +263,9 @@ pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts, limit: ModuleLimit)
     let list = section
         .modules
         .into_iter()
-        .map(|spec| {
-            let source = match (&spec.text, &spec.path) {
-                (Some(text), _) => Ok(text.clone()),
+        .map(|mut spec| {
+            let source = match (spec.text.take(), &spec.path) {
+                (Some(text), _) => Ok(text),
                 (None, Some(_)) => texts
                     .get(&spec.name)
                     .cloned()
@@ -225,7 +281,10 @@ pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts, limit: ModuleLimit)
             let read = if names.insert(spec.name.clone()) {
                 source
                     .and_then(|text| match read_module(&text, &input) {
-                        Ok(def) => Ok((text, def)),
+                        Ok(mut def) => {
+                            spec.permissions.restrict(&mut def);
+                            Ok((text, def))
+                        }
                         Err(err) => Err(Unreadable(err.to_string())),
                     })
                     .map_err(|Unreadable(detail)| ModuleProblem::Unreadable { detail })
@@ -264,6 +323,9 @@ impl Modules {
         for (key, edit) in [
             ("nameserver", &network.nameserver),
             ("default-nameserver", &network.default_nameserver),
+            ("direct-nameserver", &network.direct_nameserver),
+            ("proxy-server-nameserver", &network.proxy_server_nameserver),
+            ("fallback", &network.fallback),
             ("fake-ip-filter", &network.fake_ip_filter),
         ] {
             if let Some(edit) = edit {
@@ -348,6 +410,7 @@ impl Modules {
         for line in lines.iter().map(String::as_str).chain(rules.iter()) {
             joined.push(line);
         }
+        joined.of_modules = lines.len();
         joined
     }
 }
@@ -402,11 +465,14 @@ pub(crate) fn script_names(
 fn merged_network<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> NetworkDef {
     let networks: Vec<&NetworkDef> = modules.map(|module| &module.def.network).collect();
     let edit = |list: fn(&NetworkDef) -> &Option<ListEdit>| {
-        ListEdit::merged(networks.iter().filter_map(|network| list(network).clone()))
+        merged_edits(networks.iter().filter_map(|network| list(network).clone()))
     };
     let mut merged = NetworkDef {
         nameserver: edit(|network| &network.nameserver),
         default_nameserver: edit(|network| &network.default_nameserver),
+        direct_nameserver: edit(|network| &network.direct_nameserver),
+        proxy_server_nameserver: edit(|network| &network.proxy_server_nameserver),
+        fallback: edit(|network| &network.fallback),
         fake_ip_filter: edit(|network| &network.fake_ip_filter),
         route_exclude_address: edit(|network| &network.route_exclude_address),
         bypass_domain: edit(|network| &network.bypass_domain),

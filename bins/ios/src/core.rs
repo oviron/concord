@@ -25,7 +25,7 @@ impl Core {
         };
         let mut engine = Weak::new();
         let (embedded, _) =
-            concord_embed::Core::new(options, None, IosPlatform::new, |_, built| {
+            concord_embed::Core::new(options, None, None, IosPlatform::new, |_, built| {
                 engine = Arc::downgrade(built);
             })?;
         Ok(Core { embedded, engine })
@@ -35,6 +35,11 @@ impl Core {
         if let Some(engine) = self.engine.upgrade() {
             engine.set_pressure(level);
         }
+    }
+
+    pub fn is_out_of_memory(&self) -> bool {
+        let engine = self.engine.upgrade();
+        engine.is_some_and(|engine| engine.is_out_of_memory())
     }
 }
 
@@ -46,10 +51,11 @@ impl AsRef<concord_embed::Core> for Core {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::sync::mpsc::{Sender, channel};
     use std::time::Duration;
 
-    use concord_common::pressure::{MemoryPressure, memory_pressure};
+    use concord_common::PacketBuf;
     use concord_ffi::Receiver;
     use serde_json::{Value, json};
 
@@ -118,8 +124,22 @@ mod tests {
     #[test]
     fn the_hosts_pressure_signal_reaches_the_buffer_pools() {
         let core = Core::new(HostProfile::ios(), DEFAULT_WORKERS).unwrap();
-        assert_eq!(memory_pressure(), MemoryPressure::None);
-        core.set_pressure(3);
-        assert_eq!(memory_pressure(), MemoryPressure::Critical);
+        // What a thread holds itself goes to the pool all share as the thread ends.
+        std::thread::spawn(|| drop((0..96).map(|_| PacketBuf::take()).collect::<Vec<_>>()))
+            .join()
+            .unwrap();
+        assert!(PacketBuf::shared_cached() > 0);
+        core.set_pressure(1);
+        assert_eq!(PacketBuf::shared_cached(), 0);
+    }
+
+    #[test]
+    fn the_core_says_when_it_holds_as_much_as_it_may() {
+        for (limit, is_out) in [(1, true), (1 << 40, false)] {
+            let mut host = HostProfile::ios();
+            host.resources.memory.as_mut().unwrap().limit = NonZeroU64::new(limit).unwrap();
+            let core = Core::new(host, DEFAULT_WORKERS).unwrap();
+            assert_eq!(core.is_out_of_memory(), is_out);
+        }
     }
 }

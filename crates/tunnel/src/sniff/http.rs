@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 use concord_common::addr::split_inner_host_port;
 use concord_common::domain::lowercase;
+use concord_common::http_text::opens_http1;
 
 use super::dispatcher::DataSniffer;
 use super::error::SniffError;
@@ -69,6 +70,15 @@ fn is_method_prefix(prefix: &[u8]) -> bool {
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })
+}
+
+/// Whether `data` opens HTTP, `None` while too short to tell; `passed` keeps how far it got.
+pub(crate) fn opens_http(data: &[u8], passed: &mut usize) -> Option<bool> {
+    let preface = data.get(..H2_CLIENT_PREFACE.len()).unwrap_or(data);
+    if H2_CLIENT_PREFACE.starts_with(preface) {
+        return (preface.len() == H2_CLIENT_PREFACE.len()).then_some(true);
+    }
+    opens_http1(data, passed)
 }
 
 fn leading_char(data: &[u8]) -> Option<(char, usize)> {

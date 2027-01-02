@@ -184,7 +184,6 @@ impl Mieru {
                 &key,
                 &self.user,
                 self.pattern.clone(),
-                MTU,
                 self.factor,
                 &self.tasks,
             )

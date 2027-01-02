@@ -1,14 +1,16 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
+use boring::ssl::SslContext;
 use concord_common::ClockOffset;
-use concord_common::sync::lock;
 use rustls::ClientConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, TrustAnchor};
 
 use crate::TlsError;
+use crate::fingerprints::ClientFingerprint;
 use crate::policy::PolicyKey;
 
 pub(crate) fn system_roots() -> Vec<CertificateDer<'static>> {
@@ -47,20 +49,56 @@ pub(crate) struct ConfigKey {
     pub(crate) tls13_only: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HelloKey {
+    pub(crate) policy: PolicyKey,
+    pub(crate) alpn: Vec<String>,
+    pub(crate) hello: ClientFingerprint,
+}
+
+/// Nodes that verify alike share a config: a profile can hold 100,000 of them, and
+/// resumption is off, so a config keeps no state from one server for another.
 /// Dead configs are pruned once the map doubles past what was live, so a prune costs O(1) per
 /// insert however many nodes the profile holds.
-#[derive(Debug, Default)]
-struct Configs {
-    map: HashMap<ConfigKey, Weak<ClientConfig>>,
+#[derive(Debug)]
+pub(crate) struct Configs<K, C> {
+    map: HashMap<K, Weak<C>>,
     prune_at: usize,
+}
+
+impl<K, C> Default for Configs<K, C> {
+    fn default() -> Self {
+        Configs {
+            map: HashMap::new(),
+            prune_at: 0,
+        }
+    }
+}
+
+impl<K: Eq + Hash, C> Configs<K, C> {
+    pub(crate) fn shared(
+        &mut self,
+        key: K,
+        build: impl FnOnce() -> Result<Arc<C>, TlsError>,
+    ) -> Result<Arc<C>, TlsError> {
+        if let Some(config) = self.map.get(&key).and_then(Weak::upgrade) {
+            return Ok(config);
+        }
+        let config = build()?;
+        if self.map.len() >= self.prune_at {
+            self.map.retain(|_, config| config.strong_count() > 0);
+            self.prune_at = 2 * self.map.len();
+        }
+        self.map.insert(key, Arc::downgrade(&config));
+        Ok(config)
+    }
 }
 
 #[derive(Debug)]
 pub struct TrustStore {
     anchors: LazyLock<Anchors, AnchorsInit>,
-    /// Nodes that verify alike share a config: a profile can hold 100,000 of them, and
-    /// resumption is off, so a config keeps no state from one server for another.
-    configs: Mutex<Configs>,
+    pub(crate) configs: Mutex<Configs<ConfigKey, ClientConfig>>,
+    pub(crate) hellos: Mutex<Configs<HelloKey, SslContext>>,
     clock: Arc<ClockOffset>,
     system: Option<Arc<SystemRoots>>,
     custom: Vec<CertificateDer<'static>>,
@@ -134,7 +172,8 @@ impl TrustStore {
         });
         Arc::new(TrustStore {
             anchors: LazyLock::new(anchors),
-            configs: Mutex::new(Configs::default()),
+            configs: Mutex::default(),
+            hellos: Mutex::default(),
             clock,
             system: roots,
             custom,
@@ -156,24 +195,6 @@ impl TrustStore {
 
     pub fn clock(&self) -> &ClockOffset {
         &self.clock
-    }
-
-    pub(crate) fn shared_config(
-        &self,
-        key: ConfigKey,
-        build: impl FnOnce() -> Result<Arc<ClientConfig>, TlsError>,
-    ) -> Result<Arc<ClientConfig>, TlsError> {
-        let mut configs = lock(&self.configs);
-        if let Some(config) = configs.map.get(&key).and_then(Weak::upgrade) {
-            return Ok(config);
-        }
-        let config = build()?;
-        if configs.map.len() >= configs.prune_at {
-            configs.map.retain(|_, config| config.strong_count() > 0);
-            configs.prune_at = 2 * configs.map.len();
-        }
-        configs.map.insert(key, Arc::downgrade(&config));
-        Ok(config)
     }
 
     pub fn anchors(&self) -> &[TrustAnchor<'static>] {

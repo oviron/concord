@@ -1,6 +1,6 @@
 //! The tailnet's status as a host reads it.
 
-use concord_common::mesh::{MeshLogin, MeshPeer, MeshState, MeshStatus};
+use concord_common::mesh::{MeshHttps, MeshHttpsState, MeshLogin, MeshPeer, MeshState, MeshStatus};
 use concord_tailscale::{Digest, DigestPeer, Traffic};
 use time::OffsetDateTime;
 
@@ -48,6 +48,10 @@ fn status(digest: &Digest, login: Option<&MeshLogin>) -> MeshStatus {
         own: digest.own.as_ref().map(peer),
         exit_node: digest.exit_node.clone(),
         peers: digest.peers.iter().map(peer).collect(),
+        https: MeshHttps {
+            name: digest.cert_name.as_deref().unwrap_or_default().to_owned(),
+            state: MeshHttpsState::Idle,
+        },
     }
 }
 

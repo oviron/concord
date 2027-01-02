@@ -195,9 +195,8 @@ pub(super) fn reality_hello(fp: ClientFingerprint, mlkem: bool) -> Vec<u8> {
 pub async fn boring_hello(fp: ClientFingerprint, sni: &str) -> Vec<u8> {
     let ca = Ca::new();
     let (effective, _) = fp.effective();
-    let spec = effective.spec().unwrap();
     let connector = BoringConnector::new(
-        spec,
+        effective,
         Arc::new(CertPolicy::new(&TlsOptions::default(), ca.trust()).unwrap()),
         &[],
         None,

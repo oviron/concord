@@ -524,6 +524,8 @@ where
 }
 
 #[cfg(test)]
+mod carrier_tests;
+#[cfg(test)]
 mod ech_retry_tests;
 
 #[cfg(test)]
@@ -543,7 +545,7 @@ mod tests {
     use super::*;
     use crate::testing::quic_server;
 
-    fn loopback_link(port: u16, hop: Option<Hop>, tasks: Tasks) -> QuicLink {
+    pub(super) fn loopback_link(port: u16, hop: Option<Hop>, tasks: Tasks) -> QuicLink {
         let options = TlsOptions {
             server_name: Some("localhost".to_string()),
             alpn: vec!["h3".to_string()],

@@ -1,13 +1,14 @@
 use std::io;
 
 use bytes::BytesMut;
-use concord_common::stream_buffer::BufferRequirements;
 
 pub(crate) trait Encode: Send + Unpin + 'static {
+    /// The most payload one frame carries; 0 when that varies.
+    const MTU: usize;
+
     fn seal_stream(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()>;
     fn seal_chunk(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()>;
     fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()>;
-    fn write_requirements(&self) -> BufferRequirements;
 }
 
 pub(crate) trait Decode: Send + Unpin + 'static {

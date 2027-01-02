@@ -3,33 +3,35 @@ use std::error::Error as _;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::HttpFacts;
 use concord_common::intercept::{
-    ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
+    ConnTag, HeldConn, InterceptFlow, MatchedRule, Route, UpstreamRequest,
 };
+use concord_common::pressure::MemoryPressure;
 use concord_common::sync::lock;
-use concord_common::{BoxStream, Decryption, Tasks, Undecrypted};
+use concord_common::{BoxStream, Decryption, FlowProtocol, Tasks, Undecrypted};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::activity::{Activity, ActivityGuard, idle_since};
 use crate::body::Body;
 use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
+use crate::rules::RuleAccess;
 use crate::script::ScriptDial;
 
 mod connect;
@@ -37,6 +39,7 @@ mod connect;
 pub(crate) use connect::Unopened;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_WHEN_SHORT: Duration = Duration::from_secs(10);
 const MAX_IDLE_PER_HOST: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +79,7 @@ pub(crate) struct UpConn {
 #[derive(Debug)]
 pub(crate) struct Hop {
     pub chain: Arc<[Arc<str>]>,
-    pub rule: Option<RuleLabel>,
+    pub rule: Option<MatchedRule>,
 }
 
 impl Hop {
@@ -118,39 +121,13 @@ struct Ready {
     hop: Arc<Hop>,
 }
 
-#[derive(Default)]
-struct Activity {
-    inflight: AtomicUsize,
-    last: Mutex<Option<Instant>>,
-    done: Notify,
-}
-
-impl Activity {
-    fn never_began(&self) -> bool {
-        self.inflight.load(Ordering::Acquire) == 0 && lock(&self.last).is_none()
-    }
-}
-
-pub(crate) struct ActivityGuard(Arc<Activity>);
-
-impl Drop for ActivityGuard {
-    fn drop(&mut self) {
-        {
-            let mut last = lock(&self.0.last);
-            *last = Some(Instant::now());
-        }
-        if self.0.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.done.notify_one();
-        }
-    }
-}
-
 /// Serves the decrypted requests of one client connection.
 pub(crate) struct Session {
     pub core: Arc<Core>,
     pub scheme: Scheme,
     pub host: String,
     pub flow: InterceptFlow,
+    pub rules: RuleAccess,
     pool: Mutex<HashMap<PoolKey, Vec<UpConn>>>,
     key_locks: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     ready: Mutex<Option<Ready>>,
@@ -174,6 +151,7 @@ impl Session {
         let tasks = core.tasks.with_stop(ended.clone());
         let per_request = scheme == Scheme::Http && core.shared.dialer.reads_http(&flow);
         Arc::new(Session {
+            rules: core.config.rules.access(),
             core,
             scheme,
             host,
@@ -197,31 +175,44 @@ impl Session {
     }
 
     pub fn begin_request(&self) -> ActivityGuard {
-        self.activity.inflight.fetch_add(1, Ordering::Relaxed);
-        ActivityGuard(self.activity.clone())
+        self.activity.begin()
     }
 
     pub fn spawn_relay(&self, relay: impl Future<Output = ()> + Send + 'static) {
         lock(&self.relays).push(self.tasks.spawn(relay));
     }
 
-    fn is_own_server(&self, host: &str, port: u16) -> bool {
+    fn is_own_address(&self, host: &str, port: u16) -> bool {
         port == self.flow.port && host.eq_ignore_ascii_case(&self.host)
+    }
+
+    fn is_own_server(&self, https: bool, host: &str, port: u16) -> bool {
+        https == self.https() && self.is_own_address(host, port)
     }
 
     /// The client connection's flow for the server it came for, so that it is
     /// routed as it would be undecrypted, and a copy pointed at any other
     /// address a rewrite sends a request to.
-    pub fn upstream_flow(&self, host: &str, port: u16) -> InterceptFlow {
-        if self.is_own_server(host, port) {
+    fn flow_to(&self, host: &str, port: u16) -> InterceptFlow {
+        if self.is_own_address(host, port) {
             return self.flow.clone();
         }
         self.flow.retarget(host, port)
     }
 
+    pub fn upstream_flow(&self, https: bool, host: &str, port: u16) -> InterceptFlow {
+        let mut flow = self.flow_to(host, port);
+        flow.carries = Some(if https {
+            FlowProtocol::Https
+        } else {
+            FlowProtocol::Http
+        });
+        flow
+    }
+
     /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
-    pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
-        if self.per_request.load(Ordering::Relaxed) || !self.is_own_server(host, port) {
+    pub(crate) fn opened_for(&self, https: bool, host: &str, port: u16) -> Option<u64> {
+        if self.per_request.load(Ordering::Relaxed) || !self.is_own_server(https, host, port) {
             return None;
         }
         lock(&self.opened).as_ref().map(|conn| conn.seq)
@@ -262,9 +253,10 @@ impl Session {
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
     /// could leave it elsewhere, or it goes to a server a rewrite chose.
-    pub fn routes_apart(&self, host: &str, port: u16) -> bool {
+    pub fn routes_apart(&self, https: bool, host: &str, port: u16) -> bool {
         self.per_request.load(Ordering::Relaxed)
-            || !self.is_own_server(host, port) && self.core.shared.dialer.reads_http(&self.flow)
+            || !self.is_own_server(https, host, port)
+                && self.core.shared.dialer.reads_http(&self.flow)
     }
 
     /// Shows `chain` on the exchange and lists a connection that never opened, closed at once.
@@ -273,7 +265,7 @@ impl Session {
         cap: &Cap,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        rule: Option<&RuleLabel>,
+        rule: Option<&MatchedRule>,
     ) {
         cap.routed(chain, rule);
         if let Some(id) = self.core.shared.dialer.record_closed(flow, chain, rule) {
@@ -285,12 +277,11 @@ impl Session {
     /// listing a failed dial under the exchange as a connection of its own.
     async fn dial(
         &self,
-        host: &str,
-        port: u16,
+        key: &PoolKey,
         cap: &Cap,
         routed: Option<&mut Routed>,
     ) -> io::Result<(BoxStream, Option<Arc<ConnTag>>, Arc<Hop>)> {
-        let flow = self.upstream_flow(host, port);
+        let flow = self.upstream_flow(key.https, &key.host, key.port);
         let dialer = &self.core.shared.dialer;
         let request = UpstreamRequest {
             flow: flow.clone(),
@@ -332,8 +323,7 @@ impl Session {
         let mut slot = lock(&self.ready);
         let ready = slot.as_ref()?;
         let negotiated_h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-        let fits = key.https
-            && self.is_own_server(&key.host, key.port)
+        let fits = self.is_own_server(key.https, &key.host, key.port)
             && key
                 .route
                 .as_ref()
@@ -363,7 +353,7 @@ impl Session {
             let conn = self.start(ready.tls, h2, ready.conn, ready.hop).await?;
             return Ok(self.register(key, conn, cap));
         }
-        let (stream, upstream, hop) = self.dial(&key.host, key.port, cap, routed).await?;
+        let (stream, upstream, hop) = self.dial(key, cap, routed).await?;
         cap.attach(upstream.as_ref());
         let conn = if key.https {
             let protocols: &[&str] = if http1 {
@@ -506,7 +496,7 @@ impl Session {
             let guard = session.begin_request();
             session.handle(request, guard)
         });
-        let idle = idle_watch(self.activity.clone());
+        let idle = self.idle();
         let replaced = &self.core.replaced;
         if h2 {
             let mut builder = server2::Builder::new(self.tasks.clone());
@@ -540,6 +530,22 @@ impl Session {
         let relays = std::mem::take(&mut *lock(&self.relays));
         for relay in relays {
             let _ = relay.await;
+        }
+    }
+
+    /// Ends once the connection has carried no request for as long as memory lets it stay.
+    async fn idle(&self) {
+        let started = Instant::now();
+        let mut pressure = self.core.shared.pressure.watch();
+        loop {
+            let most = match *pressure.borrow_and_update() {
+                MemoryPressure::Critical => IDLE_WHEN_SHORT,
+                MemoryPressure::None | MemoryPressure::Warning => IDLE_TIMEOUT,
+            };
+            tokio::select! {
+                () = idle_since(&self.activity, started, most) => return,
+                Ok(()) = pressure.changed() => {}
+            }
         }
     }
 
@@ -587,23 +593,6 @@ fn log_end(result: Result<(), hyper::Error>) {
     }
 }
 
-async fn idle_watch(activity: Arc<Activity>) {
-    let mut started = None;
-    loop {
-        if activity.inflight.load(Ordering::Acquire) > 0 {
-            activity.done.notified().await;
-            continue;
-        }
-        let now = Instant::now();
-        let since = lock(&activity.last).unwrap_or_else(|| *started.get_or_insert(now));
-        let deadline = since + IDLE_TIMEOUT;
-        if now >= deadline {
-            return;
-        }
-        tokio::time::sleep_until(deadline).await;
-    }
-}
-
 #[cfg_attr(
     not(feature = "script"),
     allow(dead_code, reason = "only the interpreter reads what a run is given")
@@ -615,7 +604,9 @@ pub(crate) struct SessionDial {
 #[async_trait]
 impl ScriptDial for SessionDial {
     async fn dial(&self, host: &str, port: u16) -> io::Result<BoxStream> {
-        let flow = self.session.upstream_flow(host, port);
+        let mut flow = self.session.flow_to(host, port);
+        // What a script opens here is its own to choose.
+        flow.carries = None;
         self.session
             .core
             .shared
@@ -638,6 +629,8 @@ impl ScriptDial for SessionDial {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::body::{ExchangeBody, empty};
     use crate::body_pool::BodyLease;
@@ -775,64 +768,35 @@ mod tests {
         assert_eq!(second.connections.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn an_activity_ends_even_after_a_holder_poisoned_its_clock() {
-        let activity = Arc::new(Activity::default());
-        activity.inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = ActivityGuard(activity.clone());
-        concord_test_support::poison(&activity.last);
-        drop(guard);
-        assert_eq!(activity.inflight.load(Ordering::Relaxed), 0);
-        assert!(lock(&activity.last).is_some());
-    }
+    #[tokio::test]
+    async fn an_idle_connection_ends_after_ten_seconds_once_memory_is_very_tight() {
+        use tokio::time::sleep;
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_watch_waits_for_long_inflight_requests_then_expires_at_idle_timeout() {
-        let activity = Arc::new(Activity::default());
-        activity.inflight.fetch_add(1, Ordering::AcqRel);
-        let guard = ActivityGuard(activity.clone());
-        let watch = tokio::spawn(idle_watch(activity));
-        tokio::task::yield_now().await;
-
-        tokio::time::advance(IDLE_TIMEOUT * 2).await;
-        tokio::task::yield_now().await;
-        assert!(
-            !watch.is_finished(),
-            "inflight request must keep session alive"
+        let server = h2_server(Arc::default()).await;
+        let (rig, session) = h2_session(&server).await;
+        tokio::time::pause();
+        let begun = Instant::now();
+        let after = async || {
+            session.idle().await;
+            begun.elapsed().as_secs()
+        };
+        let tightens = async {
+            sleep(Duration::from_secs(5)).await;
+            rig.mitm.set_pressure(MemoryPressure::Warning);
+            sleep(Duration::from_secs(15)).await;
+            rig.mitm.set_pressure(MemoryPressure::Critical);
+        };
+        assert_eq!(
+            tokio::join!(after(), tightens).0,
+            20,
+            "idle since it opened"
         );
 
-        drop(guard);
-        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            !watch.is_finished(),
-            "must wait full IDLE_TIMEOUT after request ends"
-        );
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::time::timeout(Duration::from_secs(1), watch)
-            .await
-            .expect("expires at IDLE_TIMEOUT")
-            .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_watch_expires_a_session_that_never_received_a_request() {
-        let activity = Arc::new(Activity::default());
-        let watch = tokio::spawn(idle_watch(activity));
-        tokio::task::yield_now().await;
-
-        tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            !watch.is_finished(),
-            "zero-request session must stay alive until IDLE_TIMEOUT"
-        );
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::time::timeout(Duration::from_secs(1), watch)
-            .await
-            .expect("expires at IDLE_TIMEOUT")
-            .unwrap();
+        let request = session.begin_request();
+        let answered = async {
+            sleep(Duration::from_secs(60)).await;
+            drop(request);
+        };
+        assert_eq!(tokio::join!(after(), answered).0, 90, "ten after its last");
     }
 }

@@ -354,9 +354,7 @@ impl<R: VisionRead> VisionReader<R> {
         plain.drain(..self.plain_pos);
         self.plain_pos = 0;
         let tls = self.tls();
-        if tls.has_pending_plaintext() {
-            tls.drain_plaintext(&mut plain);
-        }
+        tls.drain_plaintext(&mut plain);
         let boundary = tls.at_record_boundary();
         self.plain = plain;
         if !boundary {
@@ -1111,9 +1109,6 @@ mod tests {
     impl VisionRead for Opened {
         fn raw_read(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
             &mut self.raw
-        }
-        fn has_pending_plaintext(&mut self) -> bool {
-            !self.plain.is_empty()
         }
         fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
             out.append(&mut self.plain);

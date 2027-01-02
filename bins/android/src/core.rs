@@ -15,8 +15,12 @@ pub struct Core<C: PlatformHost> {
 }
 
 impl<C: PlatformHost> Core<C> {
-    /// `on_thread_start` runs on every runtime thread, so the JVM attachment happens once per thread.
-    pub fn new(on_thread_start: Option<ThreadHook>) -> std::io::Result<Self> {
+    /// The hooks run on every runtime thread as it starts and before it exits, so a JVM host attaches
+    /// and detaches each thread once.
+    pub fn new(
+        on_thread_start: Option<ThreadHook>,
+        on_thread_stop: Option<ThreadHook>,
+    ) -> std::io::Result<Self> {
         let options = EmbedOptions {
             host: HostProfile::android(),
             capabilities: CAPABILITIES,
@@ -25,6 +29,7 @@ impl<C: PlatformHost> Core<C> {
         let (embedded, platform) = concord_embed::Core::new(
             options,
             on_thread_start,
+            on_thread_stop,
             AndroidPlatform::<C>::new,
             |platform, engine| {
                 let weak = Arc::downgrade(engine);
@@ -113,7 +118,7 @@ mod tests {
 
     #[test]
     fn hello_names_the_android_platform_and_the_hooks_the_service_provides() {
-        let core = Core::<Silent>::new(None).unwrap();
+        let core = Core::<Silent>::new(None, None).unwrap();
         let (session, inbox) = open(&core);
         let reply = hello(&core, session, &inbox);
         assert_eq!(reply["result"]["server"]["implementation"], "concord");
@@ -127,7 +132,7 @@ mod tests {
 
     #[test]
     fn two_sessions_stream_traffic_independently() {
-        let core = Core::<Silent>::new(None).unwrap();
+        let core = Core::<Silent>::new(None, None).unwrap();
         let (first, first_inbox) = open(&core);
         let (second, second_inbox) = open(&core);
         hello(&core, first, &first_inbox);
@@ -162,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_host_set_for_the_platform_is_cleared_with_none() {
-        let core = Core::<Silent>::new(None).unwrap();
+        let core = Core::<Silent>::new(None, None).unwrap();
         core.set_platform_host(Some(Arc::new(Silent)));
         assert!(core.platform.has_host());
         core.set_platform_host(None);

@@ -74,6 +74,7 @@ pub(crate) fn cond_payload(cond: &Cond) -> String {
         Cond::SrcPort(r) | Cond::DstPort(r) | Cond::InPort(r) | Cond::Dscp(r) => r.text.clone(),
         Cond::Network(NetworkKind::Tcp) => "tcp".to_string(),
         Cond::Network(NetworkKind::Udp) => "udp".to_string(),
+        Cond::Protocol(protocol) => protocol.name().to_string(),
         Cond::Uid(r) => uids(r),
         Cond::InType(list) | Cond::InUser(list) | Cond::InName(list) | Cond::RematchName(list) => {
             list.join("/")

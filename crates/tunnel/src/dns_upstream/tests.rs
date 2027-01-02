@@ -35,7 +35,12 @@ dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, namese
         profile,
     );
     assert!(runtime.dns.is_fake_ip("198.18.0.9".parse().unwrap()));
-    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let dialer = runtime
+        .upstreams
+        .general()
+        .upgrade()
+        .unwrap()
+        .begin(concord_common::FlowProtocol::Other);
     let target = Address::new("ns.test", 853);
     let usable = [
         Address::new("192.0.2.1", 853),
@@ -67,7 +72,12 @@ proxy-groups: [{name: smart, type: smart, proxies: [remote, DIRECT], url: 'http:
         Dispatcher::new(DispatcherConfig::default()),
         profile,
     );
-    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let dialer = runtime
+        .upstreams
+        .general()
+        .upgrade()
+        .unwrap()
+        .begin(concord_common::FlowProtocol::Other);
     if let Some(ip) = target.ip() {
         runtime.dns.insert_host_by_ip(ip, "ns.test");
     }
@@ -120,7 +130,12 @@ proxy-groups: [{name: smart, type: smart, proxies: [first, DIRECT, last], url: '
         Dispatcher::new(DispatcherConfig::default()),
         profile,
     );
-    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let dialer = runtime
+        .upstreams
+        .general()
+        .upgrade()
+        .unwrap()
+        .begin(concord_common::FlowProtocol::Other);
     let target = Address::new("ns.test", 853);
     let lookup = FailedBootstrap(OnceLock::new());
     let err = dialer
@@ -150,11 +165,51 @@ async fn a_node_asked_for_the_joined_networks_own_lookup_is_barred_from_the_netw
         Dispatcher::new(DispatcherConfig::default()),
         profile,
     );
-    let general = runtime.upstreams.general().upgrade().unwrap().begin();
+    let general = runtime
+        .upstreams
+        .general()
+        .upgrade()
+        .unwrap()
+        .begin(concord_common::FlowProtocol::Other);
     assert_eq!(general.exchange_node("et", b"q").await.unwrap(), b"");
-    let own = runtime.upstreams.own().upgrade().unwrap().begin();
+    let own = runtime
+        .upstreams
+        .own()
+        .upgrade()
+        .unwrap()
+        .begin(concord_common::FlowProtocol::Other);
     assert_eq!(
         own.exchange_node("et", b"q").await.unwrap(),
         concord_common::mesh::TAILSCALE.as_bytes()
     );
+}
+
+#[tokio::test]
+async fn a_query_sent_by_the_rules_matches_the_protocol_of_its_upstream() {
+    use concord_common::FlowProtocol::{Dns, Doh, Dot, Http};
+    for (carries, rule) in [(Doh, 0), (Dot, 1), (Http, 2), (Dns, 3)] {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel =
+            Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
+        let runtime = test_runtime_with_profile(
+            &tunnel,
+            tunnel.inner(),
+            GateOutbound::direct(true),
+            Dispatcher::new(DispatcherConfig::default()),
+            crate::udp::tests::lifecycle::profile_of(
+                "rules: ['PROTOCOL,DOH,DIRECT', 'PROTOCOL,HTTPS,DIRECT', 'PROTOCOL,HTTP,DIRECT', 'MATCH,DIRECT']",
+            ),
+        );
+        runtime.program.set_stats_enabled(true);
+        tunnel.set_live(crate::runtime::LiveOptions::default());
+        let general = runtime.upstreams.general().upgrade().unwrap();
+        let target = Address::new("192.0.2.1", 443);
+        let _ = general
+            .begin(carries)
+            .connect(RESPECT_RULES, &target, &Bootstrap)
+            .await;
+        let rules = runtime.program.rules_activity();
+        let matched = rules.iter().position(|rule| rule.hit_count > 0);
+        assert_eq!(matched, Some(rule), "{carries:?}");
+    }
 }

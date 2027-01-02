@@ -17,7 +17,7 @@ use crate::heads::Heads;
 use crate::pattern::Pattern;
 use crate::rules::Rules;
 use crate::rules::index::UrlIndex;
-use crate::script::{Script, ScriptHost, ScriptKind};
+use crate::script::ScriptHost;
 
 fn stored_name(url: &str) -> String {
     let id = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -26,7 +26,7 @@ fn stored_name(url: &str) -> String {
     format!("r{id:016x}")
 }
 
-fn corpus_rules(resources: &Path) -> Rules {
+fn corpus_rules(resources: &Path) -> Arc<Rules> {
     let dir = std::env::var_os("CONCORD_MODULE_CORPUS").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/tests/data/modules"),
         PathBuf::from,
@@ -82,6 +82,8 @@ fn corpus_rules(resources: &Path) -> Rules {
         resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
         ceilings: None,
+        reclaims_memory: false,
+        room: crate::shortage::Room::new(None),
         regexes: Arc::default(),
     };
     let started = Instant::now();
@@ -97,7 +99,7 @@ fn corpus_rules(resources: &Path) -> Rules {
         started.elapsed().as_secs_f64() * 1e3
     );
     let Config { rules, .. } = config;
-    rules
+    rules.held().unwrap()
 }
 
 impl UrlIndex {
@@ -115,13 +117,6 @@ fn lists(rules: &Rules) -> [(&'static str, usize, UrlIndex); 6] {
         let patterns: Vec<_> = patterns.collect();
         (name, patterns.len(), UrlIndex::new(patterns))
     }
-    let http = |script: &&Arc<Script>| {
-        matches!(
-            script.kind,
-            ScriptKind::HttpRequest | ScriptKind::HttpResponse
-        )
-    };
-    let scripts = rules.scripts.iter().filter(http);
     [
         list(
             "url-rewrite",
@@ -143,7 +138,10 @@ fn lists(rules: &Rules) -> [(&'static str, usize, UrlIndex); 6] {
             "request-mock",
             rules.request_mocks.iter().map(|rule| Some(&rule.pattern)),
         ),
-        list("script", scripts.map(|script| script.pattern())),
+        list(
+            "script",
+            rules.scripts.iter().map(|http| Some(&http.pattern)),
+        ),
     ]
 }
 

@@ -12,10 +12,9 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, IoSide, PacketBuf, PacketSession, PacketSessionExt as _,
-    Tasks, recv_packet,
+    Address, BoxRead, BoxStream, BoxWrite, IoSide, PacketSession, Tasks, recv_packet, send_slice,
 };
-use concord_platform::is_unconnected_icmp_report;
+use concord_platform::is_lost_datagram;
 use easytier_core::socket::tcp::{VirtualTcpListener, VirtualTcpSocket, VirtualTcpSplit};
 use easytier_core::socket::udp::VirtualUdpSocket;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -264,7 +263,7 @@ impl Udp {
         }
         loop {
             match self.socket.recv_from(buf).await {
-                Err(err) if is_unconnected_icmp_report(&err) => {}
+                Err(err) if is_lost_datagram(&err) => {}
                 received => return received,
             }
         }
@@ -323,12 +322,10 @@ async fn send_on(opened: &mut Opened, data: &[u8], to: SocketAddr) -> io::Result
         .ok()
         .and_then(|session| session.clone())
         .ok_or_else(closed)?;
-    let mut packet = PacketBuf::with_headroom(session.headroom());
-    packet.extend_from_slice(data);
     let to = Address::Socket(to);
     tokio::select! {
         biased;
-        sent = session.send(&mut packet, &to) => sent,
+        sent = send_slice(&*session, data, &to) => sent,
         () = async { while opened.changed().await.is_ok() {} } => Err(closed()),
     }
 }

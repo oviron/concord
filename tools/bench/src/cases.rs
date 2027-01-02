@@ -24,6 +24,11 @@ pub const ALL: &[Spec] = &[
         "no outbound protocol: the inbound, router and relay alone",
     ),
     spec(
+        "direct-http",
+        false,
+        "direct, entered through the mixed port as an HTTP proxy: CONNECT, or the absolute URI of forward-rr and forward-crr",
+    ),
+    spec(
         "rematch",
         true,
         "rematch name and sub-rule routing before DIRECT",
@@ -266,6 +271,11 @@ const fn spec(name: &'static str, udp: bool, about: &'static str) -> Spec {
 /// A tier of Concord's MITM, served DIRECT; see `mitm.rs`.
 pub fn is_mitm(spec: Spec) -> bool {
     spec.name.starts_with("mitm")
+}
+
+/// The load speaks to the mixed port as to an HTTP proxy, not by SOCKS5.
+pub fn enters_by_http(spec: Spec) -> bool {
+    spec.name == "direct-http"
 }
 
 pub fn find(name: &str) -> Option<Spec> {

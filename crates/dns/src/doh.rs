@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use concord_common::BoxStream;
 use concord_common::addr::{authority, join_host_port};
 use concord_common::resets::{Resets, Ticket, overtaken};
 use concord_common::sync::lock;
+use concord_common::{BoxStream, FlowProtocol};
 use concord_tls::TlsConnector;
 use hickory_proto::op::Message;
 use http::{Request, StatusCode, header};
@@ -182,10 +182,14 @@ impl DohClient {
     }
 
     async fn dial(&self, cx: Cx) -> io::Result<Sender> {
+        let carries = match self.tls {
+            Some(_) => FlowProtocol::Doh,
+            None => FlowProtocol::Http,
+        };
         let dial = async {
             let tcp = self
                 .connector
-                .tcp(&self.target.host, self.target.port, cx)
+                .tcp(&self.target.host, self.target.port, carries, cx)
                 .await?;
             let Some(tls) = &self.tls else {
                 return Ok((tcp, false));

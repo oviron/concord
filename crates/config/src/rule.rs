@@ -6,7 +6,7 @@ mod composition;
 pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
 
 use concord_common::domain::lowercase;
-use concord_common::{InboundKind, RuleKind};
+use concord_common::{FlowProtocol, InboundKind, RuleKind};
 
 use crate::error::{ConfigError, Result};
 use crate::filter;
@@ -78,6 +78,8 @@ pub enum Cond {
     UrlRegex(String),
     /// A `*`/`?` pattern over the request's User-Agent header, case-sensitive.
     UserAgent(String),
+    /// Left undecided by a flow that does not tell in time what it carries.
+    Protocol(FlowProtocol),
     And(Vec<Cond>),
     Or(Vec<Cond>),
     Not(Box<Cond>),
@@ -106,6 +108,18 @@ impl Cond {
             Cond::Flagged { cond, .. } => cond.type_name(),
             _ => self.kind(false).config_name(),
         }
+    }
+
+    /// Whether it holds a domain pattern of its own.
+    pub fn is_domain(&self) -> bool {
+        matches!(
+            self,
+            Cond::Domain(_)
+                | Cond::DomainSuffix(_)
+                | Cond::DomainKeyword(_)
+                | Cond::DomainWildcard(_)
+                | Cond::DomainRegex(_)
+        )
     }
 
     /// `src` is the rule's `src` parameter, which turns `GEOIP`, `IP-CIDR` and
@@ -148,6 +162,7 @@ impl Cond {
             Cond::RematchName(_) => RuleKind::RematchName,
             Cond::UrlRegex(_) => RuleKind::UrlRegex,
             Cond::UserAgent(_) => RuleKind::UserAgent,
+            Cond::Protocol(_) => RuleKind::Protocol,
             Cond::Script { .. } => RuleKind::Script,
             Cond::And(_) => RuleKind::And,
             Cond::Or(_) => RuleKind::Or,
@@ -230,6 +245,8 @@ impl fmt::Display for RuleDef {
 pub struct RuleLines {
     text: String,
     ends: Vec<usize>,
+    /// How many of the first lines are rules of modules.
+    pub of_modules: usize,
 }
 
 impl RuleLines {
@@ -237,6 +254,7 @@ impl RuleLines {
         RuleLines {
             text: String::with_capacity(bytes),
             ends: Vec::new(),
+            of_modules: 0,
         }
     }
 
@@ -336,6 +354,7 @@ pub const T1_RULE_TYPES: &[&str] = &[
     "REMATCH-NAME",
     "URL-REGEX",
     "USER-AGENT",
+    "PROTOCOL",
     "SCRIPT",
 ];
 
@@ -436,7 +455,10 @@ pub fn split_rule(line: &str, need_target: bool) -> RuleParts<'_> {
                 body = before;
             }
             if let Some(body) = body {
-                parts.payload = Cow::Owned(fields(body).collect::<Vec<_>>().join(","));
+                parts.payload = match parts.kind.as_ref() {
+                    "NOT" | "OR" | "AND" | "SUB-RULE" => Cow::Borrowed(field(body)),
+                    _ => Cow::Owned(fields(body).collect::<Vec<_>>().join(",")),
+                };
             }
         }
         _ => {
@@ -570,6 +592,17 @@ fn is_in_type(name: &str) -> bool {
     matches!(name, "SUDOKU" | "SOCKS") || InboundKind::ALL.iter().any(read)
 }
 
+pub(crate) fn protocol(name: &str) -> Result<Cond> {
+    Ok(match name.to_ascii_uppercase().as_str() {
+        "TCP" => Cond::Network(NetworkKind::Tcp),
+        "UDP" => Cond::Network(NetworkKind::Udp),
+        _ => Cond::Protocol(
+            FlowProtocol::named(name)
+                .ok_or_else(|| ConfigError::new(format!("unsupported protocol: {name}")))?,
+        ),
+    })
+}
+
 fn build_cond(parts: &RuleParts<'_>, remaining: usize) -> Result<Cond> {
     let remaining = descend(remaining)?;
     let (kind, payload) = (parts.kind.as_ref(), parts.payload.as_ref());
@@ -667,6 +700,7 @@ fn build_cond(parts: &RuleParts<'_>, remaining: usize) -> Result<Cond> {
             Cond::UrlRegex(owned())
         }
         "USER-AGENT" => Cond::UserAgent(owned()),
+        "PROTOCOL" => protocol(payload)?,
         "SCRIPT" => Cond::Script {
             name: owned(),
             requires_resolve: parts.params.contains(&REQUIRES_RESOLVE),
@@ -790,6 +824,19 @@ mod tests {
     }
 
     #[test]
+    fn a_protocol_is_a_network_or_what_a_flow_carries() {
+        for (name, cond) in [
+            ("TCP", Cond::Network(NetworkKind::Tcp)),
+            ("udp", Cond::Network(NetworkKind::Udp)),
+            ("https", Cond::Protocol(FlowProtocol::Https)),
+            ("DOH3", Cond::Protocol(FlowProtocol::Doh3)),
+        ] {
+            assert_eq!(ok(&format!("PROTOCOL,{name},DIRECT")).cond, cond, "{name}");
+        }
+        assert!(err("PROTOCOL,GOPHER,DIRECT").contains("unsupported protocol: GOPHER"));
+    }
+
+    #[test]
     fn http_rules_take_a_quoted_payload() {
         let rule = ok(r#"URL-REGEX,"^http:\/\/a\.com\/(x|y),?z",REJECT-TINYGIF"#);
         assert_eq!(
@@ -812,6 +859,20 @@ mod tests {
                 Cond::UrlRegex(r"^http:\/\/.+\/amdc\/(a|b)\)".into()),
                 Cond::UserAgent("Alibaba*".into()),
             ])
+        );
+        let agent = Cond::UserAgent("*(KHTML, like Gecko)*".into());
+        let quoted = r#"(USER-AGENT , "*(KHTML, like Gecko)*")"#;
+        assert_eq!(
+            ok(&format!("AND, ( (DOMAIN, a.com) , {quoted} ) , REJECT")).cond,
+            Cond::And(vec![Cond::Domain("a.com".into()), agent.clone()])
+        );
+        assert_eq!(
+            parse_entry(&format!("OR,((NOT,({quoted})))")).unwrap().cond,
+            Cond::Or(vec![Cond::Not(Box::new(agent.clone()))])
+        );
+        assert_eq!(
+            ok(&format!("SUB-RULE, {quoted} , inner")).cond,
+            Cond::SubRule(Box::new(agent))
         );
         assert!(parse_rule("URL-REGEX,^a(b,DIRECT").is_err());
         assert_eq!(
@@ -1059,6 +1120,6 @@ mod tests {
 
     #[test]
     fn thirty_nine_types_are_known() {
-        assert_eq!(rule_type_names().count(), 40);
+        assert_eq!(rule_type_names().count(), 41);
     }
 }

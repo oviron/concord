@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::FlowProtocol;
 use concord_common::cidr::width;
 use concord_common::dns_relay::{framed, read_framed};
 use concord_config::dns::Upstream;
@@ -148,7 +149,7 @@ impl Client for NodeClient {
             .dialer
             .upgrade()
             .ok_or_else(|| io::Error::other("the tunnel is gone"))?
-            .begin();
+            .begin(FlowProtocol::Other);
         let query = encode(req)?;
         let reply = by_deadline(cx, dialer.exchange_node(&self.node, &query)).await?;
         decode(&reply)

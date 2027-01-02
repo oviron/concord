@@ -73,7 +73,7 @@ impl Session {
     /// `cut` when a handshake was cut before, so that this one has all the time left.
     async fn attempt(&self, retry: bool, cut: bool, deadline: Instant) -> Result<(), Unopened> {
         let request = UpstreamRequest {
-            flow: self.flow.clone(),
+            flow: self.upstream_flow(self.https(), &self.host, self.flow.port),
             hold: true,
             retry,
             http: None,

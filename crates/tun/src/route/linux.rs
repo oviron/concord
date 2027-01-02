@@ -1442,7 +1442,7 @@ mod tests {
 
         let recorder = Recorder::default();
         let plan = plan_linux(&marked(false, false), &iface()).unwrap();
-        let mut session = RouteSession::new(recorder.clone(), plan);
+        let mut session = RouteSession::new(Box::new(recorder.clone()), plan);
         session.install(None).await.unwrap();
         let fallback = "rule 32768 V4 Table(2022)".to_owned();
         let at = |op: Op| {

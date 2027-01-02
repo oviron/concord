@@ -14,12 +14,14 @@ use crate::heads::{HeadConditions, Heads};
 use crate::jq::{Jq, JqOutcome};
 use crate::pattern::Pattern;
 use crate::regexes::Regexes;
-use crate::script::{Script, ScriptKind};
+use crate::script::{Matching, Script, ScriptKind};
 use crate::shortage::Shortage;
-use crate::view::{HeaderAction, LineView};
+use crate::target::TargetUrl;
+use crate::view::HeaderAction;
 
 pub(crate) use concord_config::mitm::UrlAction;
 
+mod demand;
 mod index;
 mod literals;
 mod resource;
@@ -27,9 +29,12 @@ mod resource;
 pub(crate) mod testkit;
 mod views;
 
+pub(crate) use demand::{Recipe, RuleAccess, RuleStore, ScriptSource};
 #[cfg(all(test, unix))]
 pub(crate) use resource::read_resource;
-pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources, UsedFiles};
+pub(crate) use resource::{
+    AppliedFiles, FileKind, FileRecord, FileRef, PreparedResources, UsedFiles,
+};
 pub use resource::{LocalBody, PinKey, PinRead, Pins, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
@@ -45,6 +50,7 @@ pub struct UrlRewrite {
     head: Option<Pattern>,
     pub replacement: String,
     pub action: UrlAction,
+    same_host: bool,
     /// The module whose line it is; none for the profile's own.
     pub(crate) module: Option<Arc<str>>,
 }
@@ -89,6 +95,7 @@ pub struct BodyRewrite {
     pattern: Pattern,
     conditions: HeadConditions,
     action: BodyAction,
+    pub(crate) any_size: bool,
     /// The module whose line it is; none for the profile's own.
     pub(crate) module: Option<Arc<str>>,
 }
@@ -104,6 +111,30 @@ pub struct MapLocal {
     pub(crate) module: Option<Arc<str>>,
 }
 
+/// An `http-request` or `http-response` script and what an exchange must match for it to run.
+#[derive(Debug)]
+pub(crate) struct HttpScript {
+    pattern: Pattern,
+    conditions: HeadConditions,
+    pub(crate) script: Arc<Script>,
+}
+
+impl HttpScript {
+    pub(crate) fn new(script: &Arc<Script>, matching: Matching) -> Option<HttpScript> {
+        if !matches!(
+            script.kind,
+            ScriptKind::HttpRequest | ScriptKind::HttpResponse
+        ) {
+            return None;
+        }
+        Some(HttpScript {
+            pattern: matching.pattern?,
+            conditions: matching.conditions,
+            script: script.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Rules {
     pub(crate) url_rewrites: Vec<UrlRewrite>,
@@ -112,7 +143,7 @@ pub struct Rules {
     pub(crate) map_locals: Vec<MapLocal>,
     /// Loon's `mock-request-body`: bodies a request goes upstream with instead of its own.
     pub(crate) request_mocks: Vec<MapLocal>,
-    pub(crate) scripts: Vec<Arc<Script>>,
+    pub(crate) scripts: Vec<HttpScript>,
     indexes: index::Indexes,
 }
 
@@ -142,6 +173,7 @@ pub(crate) fn compile_url_rewrite(
         head: head.map(|p| Pattern::new(p, regexes)).transpose()?,
         replacement: def.replacement.clone(),
         action: def.action,
+        same_host: def.same_host,
         module: None,
     })
 }
@@ -268,6 +300,7 @@ pub(crate) fn compile_body_rewrite(
         pattern: Pattern::new(&def.pattern, regexes)?,
         conditions: HeadConditions::compile(&def.conditions, regexes)?,
         action,
+        any_size: def.any_size,
         module: None,
     })
 }
@@ -344,7 +377,7 @@ pub(crate) fn compile_map_local(
     prepared: &PreparedResources,
     files: &mut UsedFiles,
     regexes: &Arc<Regexes>,
-) -> Result<(MapLocal, LineView), LineError> {
+) -> Result<MapLocal, LineError> {
     let body = match &def.body {
         MapLocalBody::Text => LocalBody::Bytes(Bytes::copy_from_slice(def.data.as_bytes())),
         MapLocalBody::TinyGif => LocalBody::Bytes(tiny_gif().into()),
@@ -359,20 +392,14 @@ pub(crate) fn compile_map_local(
     if !header.contains_key(CONTENT_TYPE) {
         header.insert(CONTENT_TYPE, HeaderValue::from_static(def.content_type));
     }
-    let rule = MapLocal {
+    Ok(MapLocal {
         pattern: Pattern::new(&def.pattern, regexes)?,
         conditions: HeadConditions::compile(&def.conditions, regexes)?,
         status: def.status,
         header,
         body,
         module: None,
-    };
-    let data = match def.body {
-        MapLocalBody::TinyGif => "",
-        _ => &def.data,
-    };
-    let view = views::map_local_view(&rule, def.body.data_type(), data, def.request, &def.header);
-    Ok((rule, view))
+    })
 }
 
 fn first_local<'r>(
@@ -392,20 +419,17 @@ impl Rules {
             || !self.body_rewrites.is_empty()
             || !self.map_locals.is_empty()
             || !self.request_mocks.is_empty()
-            || self.scripts.iter().any(|script| {
-                matches!(
-                    script.kind,
-                    ScriptKind::HttpRequest | ScriptKind::HttpResponse
-                )
-            })
+            || !self.scripts.is_empty()
     }
 
+    /// The first rewrite that applies, what it gives, and where a `Header` one sends the request.
     pub(crate) fn rewrite_url_from(
         &self,
         scan: &RequestScan,
-        url: &str,
+        from: &TargetUrl,
         heads: &Heads<'_>,
-    ) -> Option<(&UrlRewrite, String)> {
+    ) -> Option<(&UrlRewrite, String, Option<TargetUrl>)> {
+        let url = from.raw.as_str();
         for &idx in &scan.url_rewrites {
             let Some(rule) = self.url_rewrites.get(idx as usize) else {
                 continue;
@@ -414,10 +438,21 @@ impl Rules {
                 continue;
             }
             if rule.action.rejects() {
-                return Some((rule, String::new()));
+                return Some((rule, String::new(), None));
             }
-            let replaced = rule.pattern.replace(url, &rule.replacement, false)?;
-            return Some((rule, replaced));
+            let mut replaced = rule.pattern.replace(url, &rule.replacement, false)?;
+            let target = match rule.action {
+                UrlAction::Header => TargetUrl::parse_http(&replaced),
+                _ if rule.same_host => TargetUrl::of_redirect(url, &replaced),
+                _ => None,
+            };
+            if rule.same_host {
+                match &target {
+                    Some(to) if to.keeps_host_of(from) => replaced.clone_from(&to.raw),
+                    _ => continue,
+                }
+            }
+            return Some((rule, replaced, target));
         }
         None
     }
@@ -488,7 +523,8 @@ impl Rules {
         scan.scripts
             .iter()
             .filter_map(|&idx| self.scripts.get(idx as usize))
-            .find(|script| script.matches_http(url, false) && heads.allow(&script.conditions))
+            .find(|http| http.pattern.is_match(url) && heads.allow(&http.conditions))
+            .map(|http| &http.script)
     }
 
     pub(crate) fn response_plan_rewrites_body(&self, plan: &ResponsePlan) -> bool {
@@ -498,8 +534,8 @@ impl Rules {
         !plan.bodies.is_empty()
             || scripts
                 .filter_map(|&idx| self.scripts.get(idx as usize))
-                .find(|script| script.requires_body || script.conditions.is_empty())
-                .is_some_and(|script| script.requires_body)
+                .find(|http| http.script.requires_body || http.conditions.is_empty())
+                .is_some_and(|http| http.script.requires_body)
     }
 
     pub(crate) fn response_rules_from(
@@ -528,7 +564,8 @@ impl Rules {
             .scripts
             .iter()
             .filter_map(|&idx| self.scripts.get(idx as usize))
-            .find(|script| heads.allow(&script.conditions));
+            .find(|http| heads.allow(&http.conditions))
+            .map(|http| &http.script);
         (headers, bodies, script)
     }
 }
@@ -542,6 +579,7 @@ mod tests {
     use super::resource::{ResourceSeen, local_file, read_resource_seen};
     use super::testkit::*;
     use super::*;
+    use crate::view::LineView;
 
     fn rewrite(line: &str) -> (UrlAction, String) {
         let rule = parse_url_rewrite(line).unwrap_or_else(|err| panic!("{line}: {err}"));
@@ -1104,7 +1142,6 @@ mod tests {
         let [one, two] = [(); 2].map(|()| {
             match compile_map_local(&local, &prepared, &mut files, &Arc::default())
                 .unwrap()
-                .0
                 .body
             {
                 LocalBody::Bytes(bytes) => bytes,

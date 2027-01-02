@@ -24,11 +24,12 @@ use crate::ciphers;
 use crate::client_auth::ClientAuth;
 use crate::conn::TlsConn;
 use crate::ech::BoringRejection;
-use crate::fingerprints::{Ext, FingerprintSpec, GREASE};
+use crate::fingerprints::{ClientFingerprint, Ext, FingerprintSpec, GREASE};
 use crate::policy::CertPolicy;
 use crate::record::{Keys, RecordStream};
 use crate::record_io::RecordIo;
 use crate::tls13::schedule::Suite;
+use crate::trust::HelloKey;
 
 pub(crate) type BoringStream = tokio_boring::SslStream<RecordIo<BoxStream>>;
 
@@ -47,7 +48,7 @@ struct VerifyCx {
 }
 
 pub(crate) struct BoringConnector {
-    ctx: SslContext,
+    ctx: Arc<SslContext>,
     index: boring::ex_data::Index<Ssl, Arc<VerifyCx>>,
     log: boring::ex_data::Index<Ssl, LogSlot>,
     ech_grease: bool,
@@ -179,12 +180,41 @@ fn alpn_wire(protocols: &[String]) -> Result<Vec<u8>, TlsError> {
 
 impl BoringConnector {
     pub(crate) fn new(
-        spec: &'static FingerprintSpec,
+        hello: ClientFingerprint,
         policy: Arc<CertPolicy>,
         alpn: &[String],
         client_auth: Option<ClientAuth>,
         ech_config_list: Option<Vec<u8>>,
     ) -> Result<Self, TlsError> {
+        let spec = hello
+            .spec()
+            .ok_or_else(|| TlsError::Config(format!("no hello for fingerprint {hello}")))?;
+        let ctx = if client_auth.is_some() || ech_config_list.is_some() {
+            Self::context(spec, policy, alpn, client_auth)?
+        } else {
+            let key = HelloKey {
+                policy: policy.key(),
+                alpn: alpn.to_vec(),
+                hello,
+            };
+            let keeper = policy.clone();
+            lock(&keeper.trust().hellos).shared(key, || Self::context(spec, policy, alpn, None))?
+        };
+        Ok(Self {
+            ctx,
+            index: slot(&VERIFY_SLOT)?,
+            log: slot(&LOG_SLOT)?,
+            ech_grease: spec.ech_grease.is_some(),
+            ech_config_list,
+        })
+    }
+
+    fn context(
+        spec: &FingerprintSpec,
+        policy: Arc<CertPolicy>,
+        alpn: &[String],
+        client_auth: Option<ClientAuth>,
+    ) -> Result<Arc<SslContext>, TlsError> {
         let mut builder =
             SslContextBuilder::new(SslMethod::tls()).map_err(|e| boring_err("context", e))?;
         builder.set_mode(SslMode::ENABLE_PARTIAL_WRITE | SslMode::ACCEPT_MOVING_WRITE_BUFFER);
@@ -285,13 +315,7 @@ impl BoringConnector {
                 record_secret(slot, line);
             }
         });
-        Ok(Self {
-            ctx: builder.build(),
-            index,
-            log,
-            ech_grease: spec.ech_grease.is_some(),
-            ech_config_list,
-        })
+        Ok(Arc::new(builder.build()))
     }
 
     /// AEAD suites leave BoringSSL's record layer once the handshake is done; a CBC suite
@@ -588,14 +612,13 @@ where
 mod tests {
     use super::*;
     use crate::TlsOptions;
-    use crate::fingerprints::ClientFingerprint;
     use crate::trust::TrustStore;
 
     fn connector() -> BoringConnector {
         let policy =
             CertPolicy::new(&TlsOptions::default(), TrustStore::new(b"", Vec::new())).unwrap();
-        let spec = ClientFingerprint::Chrome.spec().unwrap();
-        BoringConnector::new(spec, Arc::new(policy), &[], None, None).unwrap()
+        let hello = ClientFingerprint::Chrome;
+        BoringConnector::new(hello, Arc::new(policy), &[], None, None).unwrap()
     }
 
     #[test]

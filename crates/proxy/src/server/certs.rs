@@ -469,7 +469,7 @@ mod tests {
     }
 
     fn leaf(certs: &Certs) -> CertificateDer<'static> {
-        certs.current().cert[0].clone()
+        certs.live().unwrap().cert[0].clone()
     }
 
     fn leaf_of((cert, key): &(String, String)) -> CertificateDer<'static> {

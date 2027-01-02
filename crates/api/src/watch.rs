@@ -67,35 +67,48 @@ pub fn traffic(
     Subscription::new(Some(snapshot), events.boxed())
 }
 
-fn snapshot_of(mut records: Vec<Arc<ConnRecord>>, limit: Option<u32>) -> ConnectionSnapshot {
+fn snapshot_of(
+    mut records: Vec<Arc<ConnRecord>>,
+    limit: Option<u32>,
+    counters_only: bool,
+) -> ConnectionSnapshot {
     let left_out = limit.map_or(0, |limit| records.len().saturating_sub(limit as usize));
     if left_out > 0 {
         records.sort_unstable_by_key(|record| record.seq);
         records.drain(..left_out);
     }
+    let mut connections = Vec::new();
+    let mut counters = Vec::new();
+    if counters_only {
+        let totals = |record: &Arc<ConnRecord>| (record.seq, convert::connection_totals(record));
+        counters.extend(records.iter().map(totals).map(convert::connection_counter));
+    } else {
+        connections.extend(
+            records
+                .iter()
+                .map(|record| convert::connection_info(record)),
+        );
+    }
     ConnectionSnapshot {
-        connections: records
-            .iter()
-            .map(|record| convert::connection_info(record))
-            .collect(),
+        connections,
+        counters,
         more: (left_out > 0).then(|| u32::try_from(left_out).unwrap_or(u32::MAX)),
     }
 }
 
 pub fn connections(
     engine: &Engine,
-    bus: &EventBus,
-    counters: bool,
+    live: ConnStream,
     limit: Option<u32>,
 ) -> Subscription<ConnectionSnapshot, concord_proto::types::ConnectionDelta> {
-    let live: ConnStream = bus.watch_connections(counters);
     let due = live.due();
     let records = engine.connections();
     // Those left out as well, or an open told meanwhile would name them as new.
     live.list(&records);
+    let snapshot = snapshot_of(records, limit, live.counters_only());
     Subscription {
         due,
-        ..Subscription::new(Some(snapshot_of(records, limit)), live.boxed())
+        ..Subscription::new(Some(snapshot), live.boxed())
     }
 }
 

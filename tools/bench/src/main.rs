@@ -10,6 +10,7 @@
     reason = "each unsafe use in the harness states its argument in its allow(unsafe_code) reason"
 )]
 
+mod attach;
 mod awake;
 mod cases;
 mod control;
@@ -45,6 +46,7 @@ mod stats;
 mod stream;
 mod syscalls;
 mod tailscale;
+mod udp;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -410,74 +412,6 @@ fn compare(args: CompareArgs) -> Result<bool, String> {
     Ok(failures.is_empty())
 }
 
-fn parse_attach(text: &str) -> Result<runner::Attached, String> {
-    let (name, target) = text.split_once('=').ok_or(format!(
-        "--attach {text}: expected NAME=pid:<N> or NAME=pkg:<name>"
-    ))?;
-    let pid = match target.split_once(':') {
-        Some(("pid", pid)) => pid
-            .parse()
-            .map_err(|_| format!("--attach {text}: bad pid"))?,
-        Some(("pkg", process)) => {
-            let out = std::process::Command::new("pidof")
-                .arg(process)
-                .output()
-                .map_err(|e| format!("pidof: {e}"))?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut pids = text.split_whitespace();
-            let pid = pids
-                .next()
-                .and_then(|p| p.parse().ok())
-                .ok_or(format!("no process named {process}"))?;
-            if pids.next().is_some() {
-                return Err(format!(
-                    "more than one process named {process}; pass pid:<N>"
-                ));
-            }
-            pid
-        }
-        _ => {
-            return Err(format!(
-                "--attach {text}: expected NAME=pid:<N> or NAME=pkg:<name>"
-            ));
-        }
-    };
-    Ok(runner::Attached {
-        name: name.to_string(),
-        pid,
-    })
-}
-
-fn parse_uid(text: &str) -> Result<u32, String> {
-    if let Some(package) = text.strip_prefix("pkg:") {
-        let out = std::process::Command::new("pm")
-            .args(["list", "packages", "-U", package])
-            .output()
-            .map_err(|e| format!("pm: {e}"))?;
-        return String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|l| {
-                let rest = l.strip_prefix("package:")?;
-                let (name, uid) = rest.split_once(" uid:")?;
-                (name == package).then(|| uid.trim().parse().ok()).flatten()
-            })
-            .ok_or(format!("no package {package}"));
-    }
-    text.parse()
-        .map_err(|_| format!("--load-uid {text}: expected a uid or pkg:<package>"))
-}
-
-fn parse_via(text: &str) -> Result<socks::Entry, String> {
-    match text.split_once(':') {
-        _ if text == "tun" => Ok(socks::Entry::Tun),
-        Some(("socks", address)) => address
-            .parse()
-            .map(socks::Entry::Socks)
-            .map_err(|_| format!("--via {text}: expected socks:HOST:PORT")),
-        _ => Err(format!("--via {text}: expected socks:HOST:PORT or tun")),
-    }
-}
-
 fn seconds(value: f64) -> Duration {
     Duration::from_secs_f64(value.max(0.0))
 }
@@ -525,6 +459,47 @@ fn server_binary(
         let core = cores.iter().find(|c| c.kind == Kind::Mihomo);
         (!needed).then(|| core.map(|c| c.binary.clone()).unwrap_or_default())
     })
+}
+
+/// What about this machine may blur the figures.
+fn noise(
+    shared: bool,
+    held_back_from: Option<usize>,
+    allowed: usize,
+    thermal: Option<u64>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if shared {
+        warnings.push(if cfg!(any(target_os = "linux", target_os = "android")) {
+            "fewer than 4 CPUs or --cpus off: the processes share CPUs".to_string()
+        } else {
+            "no CPU isolation on this OS: the core, server, origin and load generator share CPUs; \
+             read wait_share and the *_cores columns before trusting a throughput ceiling"
+                .to_string()
+        });
+    }
+    if let Some(present) = held_back_from {
+        warnings.push(format!(
+            "only {allowed} of {present} CPUs are allowed to this process (on a phone, often power \
+             management holding back the big cores): the automatic split may be uneven; check *_cores or pass --cpus"
+        ));
+    }
+    if let Some(status) = thermal.filter(|s| *s > 0) {
+        warnings.push(format!(
+            "the device reports thermal status {status}: it is throttling"
+        ));
+    }
+    if env::on_battery() == Some(true) {
+        warnings.push("running on battery: the CPU may be throttled".into());
+    }
+    if let Some(load) = env::load_average()
+        && load > 2.0
+    {
+        warnings.push(format!(
+            "1-minute load average is {load:.1}: other work will add noise"
+        ));
+    }
+    warnings
 }
 
 fn run(args: RunArgs) -> Result<bool, String> {
@@ -575,6 +550,9 @@ fn run(args: RunArgs) -> Result<bool, String> {
             .ok_or(format!("--background: {name} is not a tcp or udp workload"))?;
         plan.background = Some(background);
     }
+    if args.attach.is_empty() {
+        plan.check()?;
+    }
 
     let link = match (&args.link, args.tun) {
         (Some(text), _) => Some(Link::parse(text)?),
@@ -601,15 +579,15 @@ fn run(args: RunArgs) -> Result<bool, String> {
     let attached = args
         .attach
         .iter()
-        .map(|a| parse_attach(a))
+        .map(|a| attach::core(a))
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(uid) = &args.load_uid {
-        socks::set_load_uid(parse_uid(uid)?);
+        socks::set_load_uid(attach::uid(uid)?);
     }
     let entry = match (&args.via, attached.is_empty()) {
         (_, true) => None,
         (None, false) => return Err("--attach needs --via socks:HOST:PORT or --via tun".into()),
-        (Some(via), false) => Some(parse_via(via)?),
+        (Some(via), false) => Some(attach::via(via)?),
     };
     let mihomo = args.mihomo.clone();
     let cores: Vec<CoreSpec> = core::specs(&args)
@@ -653,37 +631,12 @@ fn run(args: RunArgs) -> Result<bool, String> {
     }
     env::raise_fd_limit();
 
-    let mut warnings = Vec::new();
-    if cpus.is_none() && attached.is_empty() {
-        warnings.push(if cfg!(any(target_os = "linux", target_os = "android")) {
-            "fewer than 4 CPUs or --cpus off: the processes share CPUs".to_string()
-        } else {
-            "no CPU isolation on this OS: the core, server, origin and load generator share CPUs; \
-             read wait_share and the *_cores columns before trusting a throughput ceiling"
-                .to_string()
-        });
-    }
-    if let Some(present) = present.filter(|&p| args.cpus.is_none() && allowed < p) {
-        warnings.push(format!(
-            "only {allowed} of {present} CPUs are allowed to this process (on a phone, often power \
-             management holding back the big cores): the automatic split may be uneven; check *_cores or pass --cpus"
-        ));
-    }
-    if let Some(status) = environment["thermal_status"].as_u64().filter(|s| *s > 0) {
-        warnings.push(format!(
-            "the device reports thermal status {status}: it is throttling"
-        ));
-    }
-    if env::on_battery() == Some(true) {
-        warnings.push("running on battery: the CPU may be throttled".into());
-    }
-    if let Some(load) = env::load_average()
-        && load > 2.0
-    {
-        warnings.push(format!(
-            "1-minute load average is {load:.1}: other work will add noise"
-        ));
-    }
+    let warnings = noise(
+        cpus.is_none() && attached.is_empty(),
+        present.filter(|&p| args.cpus.is_none() && allowed < p),
+        allowed,
+        environment["thermal_status"].as_u64(),
+    );
 
     environment["cpus"] = serde_json::to_value(&cpus).unwrap_or_default();
     environment["link"] = serde_json::to_value(&link).unwrap_or_default();

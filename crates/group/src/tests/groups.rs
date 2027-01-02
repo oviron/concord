@@ -688,9 +688,9 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
   - {name: muted, type: select, disable-udp: true, proxies: [DIRECT]}
 ",
     ));
-    assert!(!rig.out.node_states(Some(&["muted".into()]))[0].udp);
+    assert!(!rig.out.node_states(Some(&["muted".into()]), 1)[0].udp);
     for (name, expected) in [("off", false), ("lb", true), ("top", true), ("s", false)] {
-        let states = rig.out.node_states(Some(&[name.to_string()]));
+        let states = rig.out.node_states(Some(&[name.to_string()]), 1);
         assert_eq!(states[0].udp, expected, "{name}");
         let Resolved::Route(Route { chain, udp, .. }) = rig.resolve(name) else {
             panic!("no route through {name}");

@@ -9,7 +9,7 @@ use concord_common::mesh::MeshState;
 use concord_common::sync::lock;
 use concord_common::{DialEnv, Tasks};
 use concord_platform::Platform;
-use concord_tailscale::Digest;
+use concord_tailscale::{Certificate, Digest};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -164,6 +164,7 @@ impl SlotState {
     fn close(&mut self, to: Close) -> StepOutcome {
         let frozen = self.freeze();
         let revoked = self.detach_ready();
+        self.inbound.https.certificate = Certificate::default();
         let (authority, attempt, launch, ended) = match self.take_phase() {
             SlotPhase::Active {
                 authority,
@@ -510,6 +511,8 @@ struct SlotInner {
 
 #[path = "slot_access.rs"]
 mod access;
+#[path = "slot_https.rs"]
+mod https;
 #[path = "slot_inbound.rs"]
 mod inbound;
 pub(crate) use access::{SlotDeferred, TunnelGenErr};

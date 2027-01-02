@@ -119,13 +119,20 @@ impl Engine {
         outcomes
     }
 
-    pub fn geo_update(self: &Arc<Self>, kind: &str) -> Result<(), Failure> {
+    /// `url` is for this update alone; without one, or with an empty one, the link in force is used.
+    pub async fn geo_update(
+        self: &Arc<Self>,
+        kind: &str,
+        url: Option<String>,
+    ) -> Result<(), Failure> {
         let file = GeoFile::from_kind(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
-        let claim = self
+        self.ensure_own_route().await?;
+        let mut claim = self
             .resources
             .geo()
             .claim(file)
             .ok_or_else(|| Failure::GeoUpdating(kind.to_string()))?;
+        claim.url = url.filter(|url| !url.is_empty());
         self.resources
             .geo()
             .spawn_update(claim, self.resources.fetcher().clone());

@@ -428,3 +428,27 @@ fn random_bytes_never_panic() {
         let _ = parse_host(&data);
     }
 }
+
+#[test]
+fn a_request_line_opens_http_whatever_its_method() {
+    for (data, opens) in [
+        (
+            &b"PROPFIND /dav/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            Some(true),
+        ),
+        (b"GET / HTTP/1.0\r\n\r\n", Some(true)),
+        (H2_CLIENT_PREFACE, Some(true)),
+        (b"get key\r\n", Some(false)),
+        (b"GET  HTTP/1.1\r\n", Some(false)),
+        (b"GET / SIP/2.0\r\n", Some(false)),
+        (b"SSH-2.0-client\r\n", Some(false)),
+        (b"PROPFIND /dav/ HTT", None),
+        (b"get key", None),
+    ] {
+        assert_eq!(opens_http(data, &mut 0), opens, "{}", data.escape_ascii());
+        let mut passed = 0;
+        let mut told = (1..=data.len()).map(|len| opens_http(&data[..len], &mut passed));
+        let told = told.find_map(|told| told);
+        assert_eq!(told, opens, "byte by byte: {}", data.escape_ascii());
+    }
+}

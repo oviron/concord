@@ -16,6 +16,9 @@ pub fn parse_prefix(text: &str) -> Option<(IpAddr, u8)> {
     (bits <= width(addr)).then_some((addr, bits))
 }
 
+pub const DEFAULT_TUN_INET4: &str = "198.18.0.1/30";
+pub const DEFAULT_TUN_INET6: &str = "fdfe:dcba:9876::1/126";
+
 pub fn width(ip: IpAddr) -> u8 {
     if ip.is_ipv4() { 32 } else { 128 }
 }
@@ -136,8 +139,28 @@ impl std::str::FromStr for IpCidr {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpCidrSet {
-    v4: Vec<(u32, u32)>,
-    v6: Vec<(u128, u128)>,
+    v4: Vec<[u32; 2]>,
+    v6: Vec<[u128; 2]>,
+}
+
+/// The first and last address of each range, in ascending order.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IpRanges<'a> {
+    pub v4: &'a [[u32; 2]],
+    pub v6: &'a [[u128; 2]],
+}
+
+impl IpRanges<'_> {
+    pub fn is_empty(self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    pub fn to_set(self) -> IpCidrSet {
+        IpCidrSet {
+            v4: self.v4.to_vec(),
+            v6: self.v6.to_vec(),
+        }
+    }
 }
 
 #[inline]
@@ -161,18 +184,17 @@ impl IpCidrSet {
         IpCidrSet::default()
     }
 
-    pub fn from_ranges(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> Self {
+    pub fn from_ranges(v4: Vec<[u32; 2]>, v6: Vec<[u128; 2]>) -> Self {
         let mut set = IpCidrSet { v4, v6 };
         set.merge();
         set
     }
 
-    pub fn v4_ranges(&self) -> &[(u32, u32)] {
-        &self.v4
-    }
-
-    pub fn v6_ranges(&self) -> &[(u128, u128)] {
-        &self.v6
+    pub fn ranges(&self) -> IpRanges<'_> {
+        IpRanges {
+            v4: &self.v4,
+            v6: &self.v6,
+        }
     }
 
     pub fn add_prefix(&mut self, ip: IpAddr, bits: u8) {
@@ -180,12 +202,12 @@ impl IpCidrSet {
             IpAddr::V4(ip) => {
                 let mask = mask_v4(bits);
                 let start = u32::from(ip) & mask;
-                self.v4.push((start, start | !mask));
+                self.v4.push([start, start | !mask]);
             }
             IpAddr::V6(ip) => {
                 let mask = mask_v6(bits);
                 let start = u128::from(ip) & mask;
-                self.v6.push((start, start | !mask));
+                self.v6.push([start, start | !mask]);
             }
         }
     }
@@ -213,7 +235,7 @@ impl IpCidrSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
+        self.ranges().is_empty()
     }
 
     pub fn range_count(&self) -> usize {
@@ -252,32 +274,72 @@ impl IpCidrSet {
     /// Call `merge` first when global ascending order and coalescing are needed.
     pub fn prefixes(&self) -> impl Iterator<Item = IpCidr> {
         let v4 = self.v4.iter();
-        let v4 = v4.flat_map(|&(from, to)| cover(true, from.into(), to.into()));
+        let v4 = v4.flat_map(|&[from, to]| cover(true, from.into(), to.into()));
         v4.chain(
             self.v6
                 .iter()
-                .flat_map(|&(from, to)| cover(false, from, to)),
+                .flat_map(|&[from, to]| cover(false, from, to)),
         )
     }
 }
 
 /// Sorts and coalesces overlapping and adjacent ranges; `next` saturates at the last value.
-pub fn merge_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>, next: impl Fn(T) -> T) {
+pub fn merge_ranges<T: Copy + Ord>(ranges: &mut Vec<[T; 2]>, next: impl Fn(T) -> T) {
     ranges.sort_unstable();
-    ranges.dedup_by(|later, kept| {
-        let joins = next(kept.1) >= later.0;
+    ranges.dedup_by(|[from, to], [_, end]| {
+        let joins = next(*end) >= *from;
         if joins {
-            kept.1 = kept.1.max(later.1);
+            *end = (*end).max(*to);
         }
         joins
     });
 }
 
-fn range_contains<T: Copy + Ord>(ranges: &[(T, T)], value: T) -> bool {
-    let at = ranges.partition_point(|r| r.0 <= value);
+/// `keep` without `remove`, where each is ascending and has nothing that overlaps.
+pub fn subtract_ranges(keep: Vec<[u128; 2]>, remove: &[[u128; 2]]) -> Vec<[u128; 2]> {
+    let mut left = Vec::with_capacity(keep.len());
+    let mut cuts = remove.iter().peekable();
+    for [start, end] in keep {
+        let mut rest = Some(start);
+        while let (Some(start), Some(&&[from, to])) = (rest, cuts.peek()) {
+            if from > end {
+                break;
+            }
+            if from > start {
+                left.push([start, from - 1]);
+            }
+            rest = (to < end).then(|| start.max(to + 1));
+            if rest.is_some() {
+                cuts.next();
+            }
+        }
+        left.extend(rest.map(|start| [start, end]));
+    }
+    left
+}
+
+/// `include` minus `exclude`, as the fewest prefixes, IPv4 first.
+pub fn subtract(include: &[IpCidr], exclude: &[IpCidr]) -> Vec<IpCidr> {
+    let mut out = Vec::new();
+    for v4 in [true, false] {
+        let merged = |list: &[IpCidr]| {
+            let own = list.iter().filter(|prefix| prefix.is_ipv4() == v4);
+            let mut ranges: Vec<[u128; 2]> = own.map(|prefix| prefix.range().into()).collect();
+            merge_ranges(&mut ranges, |last| last.saturating_add(1));
+            ranges
+        };
+        for [start, end] in subtract_ranges(merged(include), &merged(exclude)) {
+            out.extend(cover(v4, start, end));
+        }
+    }
+    out
+}
+
+pub fn range_contains<T: Copy + Ord>(ranges: &[[T; 2]], value: T) -> bool {
+    let at = ranges.partition_point(|[from, _]| *from <= value);
     at.checked_sub(1)
         .and_then(|i| ranges.get(i))
-        .is_some_and(|r| value <= r.1)
+        .is_some_and(|[_, to]| value <= *to)
 }
 
 #[cfg(test)]
@@ -337,10 +399,10 @@ mod tests {
     #[test]
     fn prefixes_cover_an_unaligned_range() {
         let set = IpCidrSet::from_ranges(
-            vec![(
+            vec![[
                 u32::from(Ipv4Addr::new(10, 0, 0, 1)),
                 u32::from(Ipv4Addr::new(10, 0, 0, 6)),
-            )],
+            ]],
             Vec::new(),
         );
         let prefixes = prefixes(&set);

@@ -4,7 +4,9 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::packet::{PacketSession, UdpTarget};
-use concord_common::{Address, BoxStream, ConnStep, FlowMeta, InboundInfo, InboundKind, Network};
+use concord_common::{
+    Address, BoxStream, ConnStep, FlowMeta, FlowProtocol, InboundInfo, InboundKind, Network,
+};
 use concord_dns::UpstreamLookup;
 use concord_group::Touch;
 use tokio::time::{Instant, timeout_at};
@@ -44,12 +46,15 @@ pub(crate) struct Own<'a> {
     pub live: LiveOptions,
     /// A DNS upstream keeps its bootstrap resolver across Smart retries.
     pub lookup: Option<&'a dyn UpstreamLookup>,
+    /// Set for a DNS query, whose upstream says what it goes over.
+    pub carries: Option<FlowProtocol>,
 }
 
 impl Own<'_> {
     pub fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
         let mut flow = inner_flow(self.target, network, self.proxy);
         flow.mesh_use = self.mesh_use;
+        flow.protocol = self.carries;
         pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
         Ok(flow)
     }

@@ -25,7 +25,9 @@ Concord](#rejected-only-by-concord).
 
 **When a profile is rejected,** a core running its own profile keeps the config it runs, as mihomo does. Under a host,
 or with nothing running, the built-in empty config runs instead and refuses every connection until a profile applies;
-hijacked DNS queries are still answered, and the core's own downloads and probes still go out.
+hijacked DNS queries are still answered, and the core's own downloads and probes still go out. One refusal leaves what
+runs as it is, under a host too: a Tailscale inbound port that one of the core's own listeners holds. The working
+`config.yaml` stays as it was in every case.
 
 **In a proxy provider,** a node that would reject the profile fails that update when it comes from a file or a download:
 the provider keeps the nodes it had, or stays empty if it had none. In the profile's own `payload` it rejects the
@@ -191,6 +193,7 @@ have is ignored without an entry, as in mihomo.
 | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs`, `PATCH /rules/disable` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
 | TCP keep-alive with `keep-alive-idle` or `keep-alive-interval` unset or 0 | 15 s idle before the first probe and 15 s between probes, Go's defaults | 5 min idle and 75 s between probes, as in sing-box, on the connections Concord opens and those its proxy ports accept. Positive values the profile sets and `disable-keep-alive` are read as in mihomo, and on Android keep-alive stays off, as in mihomo |
 | Dial retries | Up to 10 per connection within 5 s | One dial per connection, as in sing-box. After a node-level failure, an unpinned smart group can try up to four more members within the same 5 s (five attempts in all). A connection MITM is to decrypt is dialed up to four times within 15 s |
+| How long sniffing waits for a TCP client | Up to 1 s for the first byte and up to 1 s more for the rest, on every port listed; after six reads in a row without a name, the address and port are not sniffed for 10 minutes | Up to 1 s in all, each time, so silent connections to an address do not keep the next one from being sniffed. Ports 25, 110, 143, 465, 587, 993 and 995 are never sniffed, even if listed, as in sing-box. A server that speaks first on another sniffed port is dialed up to 1 s late every time |
 | How long a node's request header waits for the client's first bytes, to go out with them | Up to 200 ms from the end of any sniffing, whatever the port; a plain `ss`, `vmess` or `trojan` node does not wait | Up to 200 ms from accepting the connection, for those nodes too, as sing-box waits up to 300 ms from the end of the dial. To the mail ports 25, 110, 143, 465, 587, 993 and 995 it does not wait, as in sing-box |
 | Hysteria2 `open_bi` on a stale cached QUIC session | Returns the `OpenStream()` error without clearing the cached session or retrying (`metacubex/sing-quic` `hysteria2/client.go:581-594`, matching `sagernet/sing-quic` `hysteria2/client.go:627-643`) | Forgets only that closed session and retries once within the remaining dial deadline (matching mihomo's Hysteria v1 permanent-error retry); no request bytes were sent before `open_bi` failed, and if the retry fails or the deadline is already spent the underlying `open_bi` error is returned |
 | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
@@ -205,6 +208,7 @@ have is ignored without an entry, as in mihomo.
 | A client of a v2 or v3 `shadow-tls` listener that sends no ClientHello | Waited for | Closed 15 s after it connected, the bound every listener puts on a handshake. Once the hello is in, a client stays with the handshake server as long as it likes, as in mihomo |
 | A `shadow-tls` handshake that comes back to the same server | Relayed on, one hop after another, since the handshake flow has no source for the loopback check | Refused at the second hop: the handshake flow carries the client's address, so `SRC-IP` rules match it too |
 | The ClientHello of a v2 or v3 `shadow-tls` node without `client-fingerprint` | Go's own | Chrome's, as with `client-fingerprint: chrome` |
+| `support-x25519mlkem768` left out of a node's `reality-opts` | `false`: the X25519MLKEM768 key share is taken out of the fingerprint's ClientHello | `true`: the share stays, as in Xray and sing-box, because Xray servers from 26.9.9 refuse a hello without it. It changes only the fingerprints that have the share: `chrome`, `firefox` and `safari`, also when `random` picks them. A REALITY server that knows only X25519, as Xray did before 25.5.16 and mihomo before 1.19.9, then fails the handshake if its `dest` chooses X25519MLKEM768; set `false` for a node on such a server |
 | The time window of a `vmess` listener | 120 s either side of the system clock | 120 s either side of the core's clock, which `ntp` corrects |
 | `simple-obfs` server HTTP body, `Date`, and long TLS SNI | Accepts folded header lines, buffers `req.Body` with `io.ReadAll` (accepting `Transfer-Encoding: chunked`), formats `Date` in the host's local timezone, and skips TLS SNI with a fixed 256-byte buffer (misaligning on SNI over 256 bytes) | Streams bytes past the HTTP head directly without allocating for `Content-Length`, rejects `Transfer-Encoding` from HTTP/1.1 (and `HTTP/0.0`, framed as 1.1), `chunked` included, and folded header lines (`simple-obfs` clients send neither), formats `Date` in UTC `GMT` per RFC 9110 §5.6.7, and stream-skips TLS SNI values longer than 256 bytes |
 | UDP carried over a TCP server connection (`vmess`, `vless`, `trojan`, `anytls`, and `shadowsocks` over UoT or mux) routed `DIRECT` | Checked against the `DIRECT` UDP loopback port table by the client's TCP source port, so a local client whose TCP port equals an active `DIRECT` UDP port is rejected | Checked against the TCP loopback table instead; only true TCP loops are rejected |
@@ -263,7 +267,7 @@ have is ignored without an entry, as in mihomo.
 | Listener `ech-key` without `certificate` and `private-key` | Silently ignores `ech-key` when no certificate is configured | The listener is ignored with a warning (`ech-key requires certificate`), as with `client-auth` |
 | Inbound TLS `ech-key` session resumption | Issues TLS session tickets by default (Go `crypto/tls`) | Disables session tickets and session cache on BoringSSL ECH listeners so both ordinary and Vision handshakes hand off cleanly to Concord's native record engine; non-ECH rustls listeners keep session tickets |
 | HTTP proxy authentication on keep-alive connections | Marks the TCP connection trusted after the first authenticated request, sends `Proxy-Authenticate: Basic` on `407`, returns `403` on wrong credentials, and resets `IN-USER` to empty when a later request omits `Proxy-Authorization` | Closes a listener's connections when a reload changes its users or other settings, and follows mihomo's connection-level `trusted` model, bare `Proxy-Authenticate: Basic` on `407`, and `403 Forbidden` on wrong credentials, with three security/correctness refinements: (1) once a connection is authenticated (via user or loopback `Host` credentials on either auth-required or open/`skip-auth` listeners), omitting `Proxy-Authorization` preserves the authenticated user (or host identity) and idle upstream pool; (2) sending an explicit wrong, malformed, or non-`Basic` `Proxy-Authorization` header on an authenticated connection still returns `403 Forbidden` without downgrading identity, clearing the pool, or routing; (3) `407`/`403` rejections keep the connection open for retry only on HTTP/1.1 `Proxy-Connection: keep-alive` requests with no unread body (`Content-Length: 0` or absent) and no `Connection: close` / `Proxy-Connection: close` header, closing immediately on bodies, HTTP/1.0, framing errors, or close headers |
-| SOCKS5 `CONNECT` reply | Replies success before dialing, so a dial that fails closes a connection the client already thinks open; `BIND`, other commands and an unknown address type close without a reply, and a client that offers no username/password method where one is required is asked for one anyway | Replies once the outbound is connected, or before the first read when sniffing or MITM needs the client's first bytes, with the listener's address as mihomo's reply carries; a dial that fails before then is answered with its error as sing-box answers it (`0x03` network unreachable, `0x04` host unreachable, `0x05` connection refused, `0x02` not permitted, checked in that order among the errors of every address tried, otherwise `0x01`, which includes rule and loopback rejections), and a flow that ends unanswered for any other reason closes without a reply; `BIND` and other commands get `0x07`, an unknown address type `0x08`, and a client that offers no username/password method where one is required gets `0xFF` |
+| SOCKS5 `CONNECT` reply | Replies success before dialing, so a dial that fails closes a connection the client already thinks open; `BIND`, other commands and an unknown address type close without a reply, and a client that offers no username/password method where one is required is asked for one anyway | Replies once the outbound is connected, or before the first read when sniffing, a module's rule by name, MITM or a `PROTOCOL` rule needs the client's first bytes, with the listener's address as mihomo's reply carries; a dial that fails before then is answered with its error as sing-box answers it (`0x03` network unreachable, `0x04` host unreachable, `0x05` connection refused, `0x02` not permitted, checked in that order among the errors of every address tried, otherwise `0x01`, which includes rule and loopback rejections), and a flow that ends unanswered for any other reason closes without a reply; `BIND` and other commands get `0x07`, an unknown address type `0x08`, and a client that offers no username/password method where one is required gets `0xFF` |
 | SOCKS5 `UDP ASSOCIATE` relay socket, endpoint policy, and lifetime | Serves all SOCKS5 UDP datagrams on the listener's shared UDP port without checking control connections or credentials, and replies success to `UDP ASSOCIATE` even when `udp: false` | Binds a dedicated ephemeral UDP relay socket per `UDP ASSOCIATE` (fixed-port firewalls and single-port container mappings such as `-p 7890:7890/udp` must allow the ephemeral UDP port range) and replies with its `BND.ADDR:BND.PORT`, which clients must send UDP datagrams to rather than assuming the listener port; enforces a 300 s inbound association timeout refreshed on both accepted uplink datagrams and successful downlink replies (independent of the tunnel's UDP idle timeouts) and a concurrent association cap (`0x01`, though OS FD or ephemeral-port limits may bind earlier), rejects wire `ATYP_DOMAIN` (including numeric IP text), unknown `ATYP`, and incompatible cross-family declarations other than unspecified-address fallback to the TCP peer IP and cross-family loopback port-0 fallback to loopback upfront (`0x08`), rejects multicast and IPv4 limited broadcast (`0x02`), and on global-auth listeners enforces LAN allow/deny plus handshake-auth cross-IP rules (`Host` handshakes may declare another IP only if loopback; unverified open/`skip-auth` handshakes may declare another IP only if that IP does not require auth; verified-user handshakes may declare any admitted same-family unicast IP; violations receive `0x02`) while sending replies to the source of the latest admitted datagram, as sing-box does, without additional UDP authentication (a declared port 0 admits any port of the declared IP), isolates each association's user identity and NAT flow (its flows count against the same 16,384 UDP flow cap as every other inbound's, where the least recently active flow is evicted), immediately revokes reply admission, ends the association's bound tunnel UDP flows/sessions (on tunnel handlers implementing `open_udp_assoc`; no further send starts, but one already running may still leave, and the connection may stay listed for a moment), and closes the relay socket when the TCP control connection closes or the idle timeout expires (already-established associations continue across named-listener reloads/removals until closed or timed out), and replies `0x07` when `udp: false` |
 | UDP replies to a `socks5`, `ss` or `ssr` node without a `dialer-proxy` | Taken from any sender | Taken only from the address and port the node's datagrams go to: the server, or for `socks5` the relay it answered `UDP ASSOCIATE` with (an unspecified address stands for the server's), as sing-box does for `socks` and `shadowsocks`. Replies a server sends from anywhere else are dropped |
 | A UDP datagram over 16 KiB reaching a SOCKS5 UDP relay or a TProxy UDP listener | Cut to 16 KiB | Taken whole |
@@ -324,7 +328,7 @@ service can end the affected run, remove the running notification and show the r
 automatically restart the VPN or change the user's settings.
 
 **iOS Packet Tunnel.** The system kills a Packet Tunnel extension at 50 MiB, so Concord there closes
-its connections at 45 MiB, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, those
+its connections at 46 MiB, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, those
 of Tailscale's connections included, caps the receive windows of QUIC and HTTP/2 connections, and runs MITM and scripts
 with lower limits (`docs/usage.md`, MITM In An iOS Packet Tunnel).
 
@@ -366,6 +370,9 @@ directory, so the next start does not parse them again. A cached file is tied to
 build; a file an update replaces is removed, and so are those no loaded rule set uses once each of a configuration's
 rule sets has tried to load. The directory can be deleted at any time.
 
+In an iOS Packet Tunnel the domain and IP rule sets, `.mrs` ones included, are kept there uncompressed and matched in the
+file, so the arrays that hold their rules do not stay on the heap. A set whose file cannot be written does.
+
 ## Routing
 
 `rematch` outbounds support `target-rematch-name` and `target-sub-rule`, including empty strings that clear a
@@ -374,9 +381,39 @@ rematch node, including through a group; unknown sub-rule names use the main rul
 
 `URL-REGEX` and `USER-AGENT`, which mihomo does not have, match an HTTP request as Surge's do: the first finds its
 regex, read as MITM patterns are, anywhere in the full URL, and the second matches the User-Agent header against a
-case-sensitive `*` and `?` pattern. Either payload may be double-quoted to hold commas. Until a request is read
-they are undecided: they do not match, a `NOT` around one does not turn that into a match, and matching goes on
-to the rules after them.
+case-sensitive `*` and `?` pattern. Either payload may be double-quoted to hold commas, and inside a logical rule too
+keeps the spaces around them. Until a request is read they are undecided: they do not match, a `NOT` around one does not
+turn that into a match, and matching goes on to the rules after them.
+
+`PROTOCOL`, Surge's and Loon's, which mihomo does not have either, matches what a flow carries, told by its first
+bytes and never by its port. Values are read in any case, alone or inside a logical rule:
+
+| Value | Matches |
+| --- | --- |
+| `TCP`, `UDP` | Every flow over that network, as `NETWORK` does |
+| `HTTP` | A TCP client that opens with an HTTP/1 request line or the HTTP/2 preface; the core's own queries to an `http://` DNS upstream too, which are not `DOH` |
+| `HTTPS` | A TCP client that opens with a TLS ClientHello, whatever runs inside; `DOH` and `DOT` too |
+| `QUIC` | A UDP flow whose first datagram is a QUIC Initial packet; `DOH3` and `DOQ` too |
+| `STUN` | A UDP flow whose first datagram is a STUN message with the magic cookie of RFC 5389 |
+| `DOH`, `DOH3`, `DOQ`, `DOT`, `DNS` | The core's own queries to such an upstream when the rules route them, `DNS` being plain DNS over TCP; never an app's own DNS |
+| `MTProto` | Nothing: in Surge it stands for a proxy server Concord does not have |
+
+A TCP client is given up to 200 ms from accepting its connection to send its first bytes, and only when matching
+reaches such a rule that its earlier conditions have not ruled out; the wait ends as soon as they tell. Where the
+server speaks first, as in SSH, the dial starts that much later. With such a rule anywhere in the profile, a client
+whose first bytes do not tell can also be held until the 200 ms are over when an earlier rule has already picked a
+node whose handshake carries those bytes. Where sniffing, a module's rule by name or MITM reads the connection first,
+what that read brings tells instead, even past the 200 ms, and a client that stayed silent through it is not waited on
+again. Ports 25, 110, 143, 465, 587, 993 and 995 are not waited on. A flow that has not told by then is undecided:
+neither `PROTOCOL,HTTPS` nor a `NOT` around it matches, and matching goes on to the rules after it, and so is a
+connection of the core's own other than a DNS query. So
+`AND,((DEST-PORT,443),(NOT,((PROTOCOL,HTTPS)))),REJECT` in a module lets TLS through, rejects anything else a client
+sends to port 443, UDP included, and does not reject a client that stays silent.
+
+A SOCKS5 client sends nothing before the reply to its `CONNECT`, so when a rule has to wait for its first bytes it is
+told of success before the dial, and the 200 ms count from there; if the dial then fails, its connection is closed
+instead of answered with an error code. Without a `PROTOCOL` rule on `HTTP`, `HTTPS`, `QUIC` or `STUN`, nothing
+waits and the reply still follows the dial.
 
 `SCRIPT,<name>,<policy>`, Surge's, asks the `rule` script of that name, declared in `mitm.script` or a module's
 `[Script]` as `<name> = type=rule,script-path=…`, whether it matches; the script reads Surge's `$request` and
@@ -563,7 +600,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `v1.9.0-alpha.1` serves it, `limit-fallback-upload` and `-download` included, and its `dest` is dialed through the
   rules, or the `proxy` it names; the limits refill continuously where mihomo refills in quanta; a value of 2^63 or more in a limit, which Go
   turns negative, gets the listener ignored with a warning, as does a negative `max-time-difference`, under which mihomo
-  lets no client in. A client holding the key is also let in with some ClientHellos mihomo turns to `dest`: a second or
+  lets no client in, and a `dest` without a port, with which mihomo closes every connection. A client holding the key is also let in with some ClientHellos mihomo turns to `dest`: a second or
   empty `server_name` entry or a name ending in a dot, bytes past the `supported_versions` list or an odd byte in it, an
   odd-length cipher suite list, or a malformed extension REALITY does not read; and where `server-names` allows an empty
   name and the hello names no host, the answer carries no `server_name` extension. Over v2, session tickets a TLS 1.3
@@ -714,13 +751,19 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   carriers) so the node never loops through itself. It does not carry the node's UDP: STUN, direct connections to peers
   and port mapping leave from the device as they do without a `dialer-proxy`, and the proxy needs no UDP support. STUN
   servers and peers therefore see the device's public address, and on a network that blocks direct UDP peers are reached
-  through DERP, even when the proxy could carry UDP. Known limits: a
+  through DERP, even when the proxy could carry UDP. A DERP server of the
+  tailnet's own is checked as Tailscale's client checks it: by `CertName`, or without one by the domain in `HostName`.
+  Where `HostName` is an IP address and there is no `CertName`, the certificate has to come from a trusted authority but
+  may name anyone, so whoever holds such a certificate and controls the way there can stand in for the server: it sees
+  which nodes connect and can cut them off, but not read what they send each other. A `CertName` closes that.
+  `InsecureForTests` drops the check for the one server that has it. A certificate pinned with `sha256-raw:` is accepted
+  after it expired and for another name, where Tailscale's client refuses it. Known limits: a
   proxy whose `server` is a domain outside the tailnet that resolves into an accepted subnet route still dials from a
   local socket, for TCP and UDP alike, and UDP through `DIRECT` as another proxy's `dialer-proxy` is sent from the
   device; in both cases, route the target to `TAILSCALE` with a rule or set `dialer-proxy: TAILSCALE` on the node. A WireGuard outbound whose peers
   mix tailnet and non-tailnet endpoints fails to connect. Outbound ICMP ping and non-TCP/UDP protocols into the
   tailnet, inbound tailnet connections other than to listed ports (below), subnet or exit-node advertisement, ACL tags, SSH, Taildrop, `system_interface`,
-  relay/DERP serving and certificates are not supported.
+  relay/DERP serving and certificates other than the one of the node's own name (below) are not supported.
 - **Tailscale inbound ports:** tailnet peers reach nothing on the device by default. `mesh.tailscale.inbound` lists the
   ports of the node's own tailnet addresses that lead to the same port of the device's loopback, TCP and UDP
   separately:
@@ -743,6 +786,23 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   until the next apply. A core that a host drives ignores this key, with a warning, and takes the ports from
   `tailscaleInbound: {tcp, udp}` on each `config.apply`: an apply without the field opens none. mihomo has no
   equivalent; sing-box forwards every port and passes the connections through its router.
+- **Tailscale HTTPS:** a host may have the node serve a loopback TCP port by HTTPS, on port 443 of the node's own
+  tailnet addresses, with `mesh.setHttps {network, https: {name, to, protected}}`. `name` is the node's own
+  name, which the user agreed to make public: every certificate is listed in public logs. `to` is the loopback port,
+  which need not be open to peers itself and is not opened by this, and
+  `protected` says that the `certs` directory of the node's state is left out of the system's backups. The core then
+  registers with Let's Encrypt, without an email address, proves the name through the control server, keeps the
+  certificate and its keys in `certs`, readable by the owner alone, and renews it. An `ephemeral` node writes none of
+  them and orders anew each time it starts or HTTPS is permitted again. The core does none of this without the
+  call, for another name than the node has now, or with `protected` unset. The permit is not saved: a call without
+  `https` withdraws it, and so does a restart. Port 443 opens only while a certificate for that name is in use and `to`
+  is no port the core itself listens on, and a port 443 among the admitted ports stays as it is. The connection is
+  relayed like that of any admitted port, after the TLS is taken off, and speaks HTTP/1.1. After a failure the core
+  waits an hour, or as long as the certificate authority asks, up to a week, before it tries again. `mesh.status` has it
+  in `https`: `name` is there while the control server offers a certificate for it, and `state` is `idle`, `issuing`,
+  `ready` or `failed`, the last with a `fault` (`unsupported`, `rateLimited`, `unreachable`, `storage`) and
+  `retryAt` in Unix milliseconds, absent when only a new permit brings another try. A profile cannot ask for this.
+  mihomo has no equivalent; sing-box offers the node's certificate to its TLS inbounds.
 - **EasyTier:** `type: easytier` nodes take mihomo's options and join the network with easytier-core, the engine mihomo
   embeds, which is part of every Concord build. A node starts on first use, is restarted with mihomo's backoff when it
   fails, and stops when a reload or a provider update removes it; `reset_network`, and a TUN starting with auto-detected
@@ -931,7 +991,10 @@ unpaired surrogate in what a script returns goes as U+FFFD. With `full-header-mo
 per value, grouped by name in the order each name's values came, `$response.trailers` likewise, and `$done` takes
 `headers` and `trailers` in either form.
 A script reads a body up to `limits.max-body-size` unless its line sets `max-size`, which may reach up to
-`limits.body-buffer`, the memory all bodies share; `max-size=-1` takes all of it, where Surge sets no limit. A body
+`limits.body-buffer`, the memory all bodies share; `max-size=-1` takes all of it, where Surge sets no limit. On iOS
+`max-size` may be any size, and a body for a Loon or Quantumult X line has no limit, as far as the memory left allows
+(`docs/usage.md`, MITM In An iOS Packet Tunnel). A script line with no `timeout` runs for 5 s, as in Surge; one
+in Loon's syntax for 20 s on a message and 300 s as a task, and one in Quantumult X's for 10 s and 300 s. A body
 over its script's limit passes on as it came, the script unrun. A script reads a gzip or deflate body decoded, deflate
 with or without its zlib wrapper; a body that does not decode passes on as it came, the script unrun. If the script
 leaves the body as it is, returning none or the same bytes, the message goes on compressed as it came; a body it
@@ -963,6 +1026,11 @@ reason. Conditions and logical rules in a module nest at most 32 deep; a line pa
 reason. A module's text may be at most 64 MiB, or 8 MiB on iOS, and a longer module is refused. Filling its arguments
 in, and repeating what a line says for each thing it gives, may add as much again; what goes past is left out with the
 reason.
+A line loses only the part that does not read where the rest stands without it, and the part is listed with the
+reason: a server in a `[General]` DNS list, an address in `[Host]`, an edit of `Content-Length` or
+`Transfer-Encoding` on a Loon line with other actions, and an option Loon does not have or a `timeout` that does not
+read on a script of its `if … then` syntax, which then gets the default limit. A line left with nothing is left out
+whole, as is one whose condition, URL, or option on whether the script runs or gets the body does not read.
 A requirement's `CORE_VERSION` and `SYSTEM` come from Concord, and `LANGUAGE` and, on macOS and iOS, `SYSTEM_VERSION`
 from the host (`mitm.module-language` and `mitm.module-system-version` in a profile). `SYSTEM_VERSION` reads as
 `Version 17.4.1 (Build 21E236)`; `<`, `<=`, `>` and `>=`, and `=` and `!=` beside a bare version, compare its numbers
@@ -971,9 +1039,11 @@ unknown: a requirement that turns on one leaves its line or module out as `requi
 A module's `force-http-engine-hosts` comes back as a list of its own, `force-http-hostname`, for the host to
 decide on. A rule's `extended-matching` is reported as `extendedMatching`. On a DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD or
 DOMAIN-WILDCARD rule, here and in a profile's own rules, it matches the name the flow was dialed by, the name sniffed
-from it, and the Host header of a request the MITM engine routes one by one, any of them; the SNI is known only with
-sniffing on, which Surge does always. On a URL-REGEX, RULE-SET or DOMAIN-SET rule it is not applied. A `map-local` line's `data-type=json`, which Loon writes and Surge's manual does not list, reads as text
+from it, and the Host header of a request the MITM engine routes one by one, any of them; the SNI of a flow dialed by
+name is known only with sniffing on, which Surge does always. On a URL-REGEX, RULE-SET or DOMAIN-SET rule it is not applied. A `map-local` line's `data-type=json`, which Loon writes and Surge's manual does not list, reads as text
 sent as `application/json`.
+A `URL-REGEX` or `USER-AGENT` payload that holds commas comes back in double quotes, alone or inside a logical rule, as
+a profile writes it.
 A Loon plugin's `[Rewrite]` and `[Script]` lines read in both of Loon's syntaxes. In the `if … then` form the
 `[Argument]` values come in with their types: a test on arguments alone is decided as the module is read, a line
 whose test fails is left out as `disabled`, and a header test's `^` and `$` stand for the start and end of that
@@ -982,16 +1052,20 @@ a URL rewrite, leaves its line out as `runtimeValue`; a condition the MITM lists
 the URL and the method, as `condition`. A batch of JSON edits becomes one jq filter and a batch of body replacements
 one rewrite; a batch of header edits is one rewrite per header. `reject_video` answers with an empty `video/mp4`
 body, `response.json.jq_file` names a jq file fetched as a script is, and a mock whose file is base64 is decoded when
-the rules are built. In Loon's old syntax a script's URL regex ignores case, as Loon's does, and
+the rules are built. A mock's file goes with the content type its line names, whatever the file is called; in the old
+syntax a line without `data-type` takes it from the extension in the file's URL. In Loon's old syntax a script's URL regex ignores case, as Loon's does, and
 `argument=[{a},{b}]` hands the script its arguments as a JSON object. A JSON key path that starts with `$.`, which
-authors write though Loon does not document it, starts at the body's root.
+authors write though Loon does not document it, starts at the body's root. The value of `json.add` and
+`json.replace` in the `if … then` form may be a JSON object such as `{}`, which Loon documents only in its old syntax;
+a `${name}` inside one stays text.
 A Quantumult X snippet reads with or without its `[rewrite_local]`, `[filter_local]`, `[task_local]` and `[mitm]`
 headers. Every rewrite type of its sample.conf is read; `request-header` and `response-header` rewrite the whole head
 and `echo-response` sends a file the host fetches, with the type and headers written before it. A filter's
 `force-cellular`, `multi-interface` and `via-interface` are dropped, as Concord does not pick interfaces. A task has
-no time limit in Quantumult X and gets Concord's longest, 60 s; one with `require-devices` is left out as
-`requirement`. `skip_src_ip` leaves those clients out of decryption; `skip_dst_ip`, which needs the address a host
-resolves to, is left out as `setting`. `[rewrite_remote]` and `[filter_remote]` name files the host fetches itself.
+no time limit in Quantumult X and gets 300 s; one with `require-devices` is left out as `requirement`. `skip_src_ip` leaves those clients out of decryption; `skip_dst_ip`, which needs the address a host
+resolves to, is left out as `setting`. Surge's rules (`DOMAIN, a.test, reject`) and its rejecting
+rewrites (`pattern - reject`) are read in a snippet too, as Surge's `[Header Rewrite]` reads `request-header` and
+`response-header` lines written Quantumult X's way. `[rewrite_remote]` and `[filter_remote]` name files the host fetches itself.
 A Quantumult X body script (`script-request-body`, `script-response-body`, `script-analyze-echo-response`) takes the
 body as `bodyBytes`, an `ArrayBuffer`, beside `body`, and may give back either in `$done`; given both, with `body` as
 it came, `bodyBytes` counts. `body` is a string when the body is UTF-8 and a `Uint8Array` when it is not, so binary
@@ -1014,6 +1088,12 @@ module's `DOMAIN-SET` becomes a `domain` provider of format `domain-set`, so `.e
 `example.com` too, as in Surge.
 A text is read as a Stash override when one of the top-level keys only an override has comes before any `[Section]`
 line; one that is not YAML comes back with the line it breaks at.
+`direct-dns-server`, `proxy-dns-server` and `fallback-dns-server` in `[General]`, which Surge's manual does not list,
+edit the profile's `dns.direct-nameserver`, `dns.proxy-server-nameserver` and `dns.fallback` as `dns-server` edits
+`dns.nameserver`, with the same marks and losing only the servers that do not read. The fallback servers stay out of
+the main list. With `fallback-filter` at its defaults their answer is used only when the main servers fail or give no
+address, but they are sent every address lookup the main servers are, at the same time, unless the profile sets
+`fallback-lazy-query`. A `fallback-filter` the profile sets applies to them too.
 In every format, a rewrite of `Content-Length` or `Transfer-Encoding` and a mock with a status under 200 are left out.
 So is a setting that lists no DNS server, skipped proxy, excluded route or real-IP name, which changes nothing in the
 profile; only a Stash `fake-ip-filter: []` marked `#!replace` empties the profile's.
@@ -1026,7 +1106,25 @@ as an outbound of that name, and a rule whose policy names none is left out, not
 rules go ahead of the profile's in module order, their rule sets become rule providers, their DNS and hosts entries
 edit the profile's, and their MITM lines follow the profile's; their `%INSERT%` hostnames come before the rest. A
 module that cannot be read or repeats a name takes no effect and the profile still loads. Routes and the proxy bypass
-list are the host's to apply. The remote files a module reads are fetched through the core, in the background after
+list are the host's to apply.
+While a module in force has a rule that matches by name (a DOMAIN type, GEOSITE, or a rule set other than `ipcidr`), a
+connection made to an address no name is known for is read for one, whatever the profile's `sniffer` says, `enable:
+false` included: the server name of TLS and QUIC on port 443 and the Host of plain HTTP on port 80. Only the modules'
+rules match that name; the profile's own rules, where the connection goes and what it is reported with stay as they
+are. With the profile's sniffing on, both read at once: a name it takes is used as the profile says and by the modules'
+rules, and one it leaves out, by its protocols, ports or skip lists, goes to the modules' rules alone. A TCP client has
+1 s to send its name, as with sniffing; one that is later, such as a connection opened ahead of its use, or has no name
+to read is matched by its address, and the dial to a server that speaks first starts that much later. QUIC is waited
+for up to 3 s, as with sniffing. Nothing is read in the `global` and `direct` modes, or for a listener with a `proxy`
+or `rule` of its own.
+A module's `permissions` turn off what it may do, whatever its format; all are on unless set to `false`, and a new text
+or other arguments do not change them. Without `network`, a request of its scripts sends nothing and answers with an
+error. Without `storage`, they read no stored value, and writing or removing one fails. Without `notification`, what
+they post is dropped. Without `destination`, its hosts entries, the DNS servers it names for a domain and its `dns`
+scripts are left out, a URL rewrite or redirect to another host is passed over, and a request script's URL counts only
+on the same host. The path, port, headers and body still change, and a response, one the module mocks or its script
+gives included, may still redirect the client elsewhere.
+The remote files a module reads are fetched through the core, in the background after
 an apply, and stored in `mitm/resources/` under names their content gives, with `mitm/module-resources.json`
 mapping each URL to its file; a line whose file is not stored yet takes effect once it is, and a failed fetch keeps
 the file an earlier one stored. So does a fetch whose content brings a compile error the profile in force does not

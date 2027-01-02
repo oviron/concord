@@ -53,6 +53,7 @@ pub struct Run<'p> {
     program: &'p RouteProgram,
     frames: SmallVec<[Frame; 4]>,
     root: u32,
+    past_modules: bool,
     pending: Option<Advance>,
     replay: u32,
     observed: Observed,
@@ -77,6 +78,7 @@ impl<'p> Run<'p> {
             program,
             frames,
             root: 0,
+            past_modules: false,
             pending: None,
             replay: 0,
             observed: Observed::default(),
@@ -179,6 +181,7 @@ impl<'p> Run<'p> {
         self.pending = None;
         self.replay = 0;
         self.root = 0;
+        self.past_modules = prog != 0;
         self.url_hits = None;
         self.seg_start = 0;
     }
@@ -283,7 +286,7 @@ impl<'p> Run<'p> {
         track: &mut T,
     ) -> Step<'p> {
         let program = self.program;
-        let names = Names::of(state);
+        let names = Names::of(state, !self.past_modules);
         let mut ev = Ev::new(
             flow,
             state,
@@ -466,6 +469,13 @@ impl<'p> Run<'p> {
                     self.ip_run(run, ev, pos, track)
                 }
             },
+            Op::ModulesEnd(_) => {
+                self.past_modules = true;
+                if ev.state.host.is_none() {
+                    ev.host = "";
+                }
+                Outcome::Next
+            }
         };
         (outcome, miss_end)
     }
@@ -590,6 +600,7 @@ impl<'p> Run<'p> {
         match why {
             Yield::Ip => Step::NeedIp,
             Yield::Process => Step::NeedProcess,
+            Yield::Protocol => Step::NeedProtocol,
             Yield::Script(id) => Step::NeedScript {
                 id,
                 name: self.program.script_name(id),

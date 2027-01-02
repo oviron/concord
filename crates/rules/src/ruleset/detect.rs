@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use concord_common::cidr::IpCidrSet;
 
 use super::convert::{BareLine, YamlDocument};
+use super::mapped::Stored;
 use super::{
     Behavior, Body, CompileSetError, Format, ParsedRuleSet, RuleSet, RuleSetError, SetInfo,
     convert, insert_domain, lines,
@@ -113,8 +114,8 @@ fn of_bare(entries: impl Iterator<Item = impl AsRef<str>>) -> Option<ParsedRuleS
     }
     ips.merge();
     let body = match (has_domains, has_ips) {
-        (true, false) => Body::Domain(domains.build()),
-        (false, true) => Body::Ip(ips),
+        (true, false) => Body::Domain(domains.build().map(Stored::Heap)),
+        (false, true) => Body::Ip(Stored::Heap(ips)),
         (true, true) => Body::Mixed {
             domains: domains.build(),
             ips,
@@ -200,7 +201,7 @@ impl RuleSet {
     /// The `.mrs` form of a domain set; `None` too when `from_compiled` could not read it back
     /// under `mrs_inflate_limit`.
     pub fn to_compiled(&self, mrs_inflate_limit: u64) -> Option<Vec<u8>> {
-        let Body::Domain(Some(set)) = &self.body else {
+        let Body::Domain(Some(Stored::Heap(set))) = &self.body else {
             return None;
         };
         let compiled = mrs::encode_domains(self.count as u64, set);

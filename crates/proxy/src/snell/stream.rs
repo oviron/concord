@@ -391,10 +391,11 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
             needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {
-        self.outgoing
-            .sealer
-            .write_requirements()
-            .compose_writer(self.inner.write_requirements())
+        BufferRequirements {
+            mtu: E::MTU,
+            ..BufferRequirements::default()
+        }
+        .compose_writer(self.inner.write_requirements())
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {

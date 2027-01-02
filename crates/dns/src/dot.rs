@@ -2,10 +2,10 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use concord_common::BoxStream;
 use concord_common::addr::join_host_port;
 use concord_common::resets::{Resets, Ticket};
 use concord_common::sync::lock;
+use concord_common::{BoxStream, FlowProtocol};
 use concord_tls::{TlsConnector, TlsOptions};
 use hickory_proto::op::Message;
 use tokio::time::{Instant, timeout_at};
@@ -98,7 +98,10 @@ impl DotClient {
     }
 
     async fn dial(&self, cx: Cx) -> io::Result<BoxStream> {
-        let tcp = self.connector.tcp(&self.host, self.port, cx).await?;
+        let tcp = self
+            .connector
+            .tcp(&self.host, self.port, FlowProtocol::Dot, cx)
+            .await?;
         let tls = self.tls.connect_unaligned(tcp, &self.host).await?;
         Ok(Box::new(tls))
     }

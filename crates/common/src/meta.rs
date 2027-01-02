@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::FlowProtocol;
 use crate::addr::{Address, Host, Network};
 use crate::sync::AtomicU64;
 
@@ -280,6 +281,8 @@ pub struct RouteState {
     pub host: Option<Host>,
     /// The name the flow was dialed by, when `host` is the one sniffed from it instead.
     pub dialed: Option<Host>,
+    /// The name a flow without one was read to be for, which only rules of modules match.
+    pub module_host: Option<Host>,
     pub ip: Option<IpAddr>,
     pub ip_resolved: bool,
     pub process: Option<Arc<ProcessInfo>>,
@@ -287,6 +290,9 @@ pub struct RouteState {
     pub special_rules: Option<Arc<str>>,
     pub rematch_name: Option<Arc<str>>,
     pub http: Option<Arc<HttpFacts>>,
+    /// `None` until it is read, and after that when the flow did not tell in time.
+    pub protocol: Option<FlowProtocol>,
+    pub protocol_looked_up: bool,
     /// The verdicts of the rule scripts asked so far, by the program's index of each script.
     pub scripts: Vec<(u32, bool)>,
 }

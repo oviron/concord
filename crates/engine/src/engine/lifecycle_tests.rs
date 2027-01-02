@@ -683,10 +683,12 @@ rules:
                 dscp: 0,
             },
             name: FlowName::Given("example.test".into()),
+            module_name: Default::default(),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::default(),
             dns_queries: Vec::new(),
+            carries: None,
         };
         let offer = serve_mitm(&engine, flow, server, req);
         let mut resp = Vec::new();
@@ -1349,13 +1351,15 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
         .mitm()
         .prepare_apply(
             term_b,
-            &profile_b.mitm,
-            profile_b.modules,
-            limits_b,
-            trust_b,
-            Default::default(),
-            engine.env.proxy_tasks.tasks(),
-            true,
+            super::mitm::Applied {
+                section: profile_b.mitm,
+                modules: profile_b.modules,
+                limits: limits_b,
+                trust: trust_b,
+                pins: Default::default(),
+                tasks: engine.env.proxy_tasks.tasks(),
+                etag_support: true,
+            },
         )
         .await
         .unwrap();
@@ -1635,10 +1639,12 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
         InterceptFlow {
             meta,
             name: FlowName::Given("example.test".into()),
+            module_name: Default::default(),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
+            carries: None,
         }
     };
     let empty_setup = || SetupRequest {
@@ -2143,13 +2149,15 @@ rules:
         .mitm()
         .prepare_apply(
             engine.mitm().snapshot_active().unwrap(),
-            &profile.mitm,
-            profile.modules,
-            limits,
-            engine.mitm().current_mitm().unwrap().current_trust(),
-            Default::default(),
-            engine.env.proxy_tasks.tasks(),
-            true,
+            super::mitm::Applied {
+                section: profile.mitm,
+                modules: profile.modules,
+                limits,
+                trust: engine.mitm().current_mitm().unwrap().current_trust(),
+                pins: Default::default(),
+                tasks: engine.env.proxy_tasks.tasks(),
+                etag_support: true,
+            },
         )
         .await
         .unwrap();
@@ -2996,10 +3004,12 @@ async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
             dscp: 0,
         },
         name: FlowName::Given("example.test".into()),
+        module_name: Default::default(),
         dst_ip: None,
         port: 443,
         timing: ConnTiming::default(),
         dns_queries: Vec::new(),
+        carries: None,
     };
 
     // QUIC is dropped only for a host whose TLS would be decrypted.
@@ -3351,10 +3361,12 @@ async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() 
             dst: Address::new("example.test", 80),
         },
         name: FlowName::Given("example.test".into()),
+        module_name: Default::default(),
         dst_ip: None,
         port: 80,
         timing: ConnTiming::start(),
         dns_queries: Vec::new(),
+        carries: None,
     };
     let home = tempfile::tempdir().unwrap();
     let resources = home
@@ -3417,7 +3429,7 @@ async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() 
 async fn a_closed_connection_whose_owner_still_holds_it_is_not_listed() {
     let engine = super::tests::bare_engine();
     let record = crate::usage::tests::record("dns.example", "node");
-    let held = engine.table.register(record.clone(), 0);
+    let held = engine.table.register(record.clone());
     assert_eq!(engine.connections().len(), 1);
     engine.close_connections_by_seq(&[record.seq]);
     assert!(engine.connections().is_empty());

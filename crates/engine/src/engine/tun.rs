@@ -20,9 +20,7 @@ use crate::apply::Applied;
 use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 use crate::tun::redirect::{self, RouteSets};
-use crate::tun::{
-    Hooks, KeepOffDevice, announce, congestion_of, host_has_ipv6, options_of, start_runner,
-};
+use crate::tun::{Hooks, KeepOffDevice, announce, congestion_of, options_of, start_runner};
 #[cfg(unix)]
 use crate::tun::{InheritedTun, TunStartError, vpn_options};
 
@@ -177,7 +175,7 @@ impl Engine {
         if self.env.host.platform.host_owns_tun() {
             return;
         }
-        let ipv6 = applied.general.ipv6 && host_has_ipv6(&concord_platform::interface_addrs());
+        let ipv6 = applied.general.ipv6 && applied.host_ipv6;
         let redirect = redirect::resolved(&applied.tun, applied.general.routing_mark);
         let desired = DesiredTun::of(&applied.tun, applied.tun_inet4, ipv6, redirect);
         let same = tun.desired.as_ref() == Some(&desired);

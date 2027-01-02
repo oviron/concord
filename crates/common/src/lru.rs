@@ -102,6 +102,9 @@ impl<K, V, const N: usize> Lists<K, V, N> {
     }
 
     fn push_front(&mut self, list: usize, idx: usize) {
+        if get(&self.head, list) == idx {
+            return;
+        }
         self.unlink(idx);
         let old = get(&self.head, list);
         if let Some(node) = self.node_mut(idx) {
@@ -158,12 +161,18 @@ impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
         }
     }
 
-    pub(crate) fn storage_bytes(&self) -> u64 {
+    pub fn storage_bytes(&self) -> u64 {
         self.lists.storage_bytes(&self.index)
     }
 
-    pub(crate) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Allocates for a full cache, with room for the map to rehash in place as entries come and go.
+    pub fn reserve(&mut self) {
+        self.index.reserve(2 * self.capacity);
+        self.lists.nodes.reserve_exact(self.capacity + 1);
     }
 
     pub fn len(&self) -> usize {
@@ -278,16 +287,20 @@ impl<K: Hash + Eq + Clone, V> ArcCache<K, V> {
         self.target = 0;
     }
 
-    pub(crate) fn storage_bytes(&self) -> u64 {
+    pub fn storage_bytes(&self) -> u64 {
         self.lists.storage_bytes(&self.index)
     }
 
-    pub(crate) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     pub fn len(&self) -> usize {
         self.lists.len[T1] + self.lists.len[T2]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// `get` that leaves the eviction order as it was.

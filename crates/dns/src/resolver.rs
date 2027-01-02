@@ -21,10 +21,10 @@ use tokio::task::JoinHandle;
 
 use crate::client::{ClientRef, timed_out};
 use crate::dialer::{self, Cx};
-use crate::lru::{ArcCache, LruCache};
-use crate::record::Trace;
+use crate::record::{Trace, observed};
 use crate::trie::DomainTrie;
 use crate::{DomainMatch, IpMatch, msg};
+use concord_common::lru::{ArcCache, LruCache};
 
 pub(crate) use concord_common::dns_relay::DNS_TIMEOUT;
 const DEFAULT_CACHE_SIZE: usize = 4096;
@@ -521,7 +521,7 @@ impl Group {
         } else {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
         };
-        if self.events.enabled() {
+        if observed(self.events.as_ref()) {
             let id = Trace::new(query, initiator).emit(
                 self.events.as_ref(),
                 Ok(&cached),

@@ -14,7 +14,7 @@ proxy-groups:
     .unwrap();
     let names = ["PASS", "PASS-RULE", "again", "pick"].map(String::from);
     for query in [None, Some(names.as_slice())] {
-        let states = rig.engine.node_states(query);
+        let states = rig.engine.node_states(query, usize::MAX);
         let udp = names.each_ref().map(|name| {
             states
                 .iter()

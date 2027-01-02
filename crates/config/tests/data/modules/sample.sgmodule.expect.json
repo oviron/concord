@@ -75,29 +75,29 @@
   ],
   "h2": 94,
   "url-rewrite": {
-    "49": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/a\\\\.test\\\\/old\", head: None, replacement: \"https://a.test/new\", action: Redirect302 }",
-    "50": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/a\\\\.test\\\\/moved\", head: None, replacement: \"https://a.test/new\", action: Redirect307 }",
-    "51": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/promo\", head: None, replacement: \"\", action: Reject }",
-    "52": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/banner\", head: None, replacement: \"\", action: RejectDict }",
-    "53": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/splash\", head: None, replacement: \"\", action: RejectImg }",
-    "54": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/link\\\\.a\\\\.test\\\\/\\\\?target=(.*)\", head: None, replacement: \"$1\", action: Redirect302 }",
-    "55": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\", head: None, replacement: \"https://api.b.test/v2\", action: Header }"
+    "49": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/a\\\\.test\\\\/old\", head: None, replacement: \"https://a.test/new\", action: Redirect302, same_host: false }",
+    "50": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/a\\\\.test\\\\/moved\", head: None, replacement: \"https://a.test/new\", action: Redirect307, same_host: false }",
+    "51": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/promo\", head: None, replacement: \"\", action: Reject, same_host: false }",
+    "52": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/banner\", head: None, replacement: \"\", action: RejectDict, same_host: false }",
+    "53": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/splash\", head: None, replacement: \"\", action: RejectImg, same_host: false }",
+    "54": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/link\\\\.a\\\\.test\\\\/\\\\?target=(.*)\", head: None, replacement: \"$1\", action: Redirect302, same_host: false }",
+    "55": "UrlRewriteDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\", head: None, replacement: \"https://api.b.test/v2\", action: Header, same_host: false }"
   },
   "header-rewrite": {
     "58": "HeaderRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/\", conditions: HeadConditionsDef { request: None, response: None }, edit: Add(\"x-sample\", \"1\") }",
     "59": "HeaderRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/\", conditions: HeadConditionsDef { request: None, response: None }, edit: Del(\"cookie\") }",
     "60": "HeaderRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/\", conditions: HeadConditionsDef { request: None, response: None }, edit: Replace(\"user-agent\", \"Sample/1.0\") }",
     "61": "HeaderRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/\", conditions: HeadConditionsDef { request: None, response: None }, edit: ReplaceRegex(\"set-cookie\", \"(a)=1\", \"$1=2\") }",
-    "62": "error Unknown: unknown action \"url\""
+    "62": "HeaderRewriteDef { response: false, pattern: \"^https?:\\\\/\\\\/(docs|wiki)\\\\.a\\\\.test\\\\/\", conditions: HeadConditionsDef { request: None, response: None }, edit: Text(\"(\\\\r\\\\n)Accept-Language:.+(\\\\r\\\\n)\", \"$1Accept-Language: en-us$2\") }"
   },
   "body-rewrite": {
-    "65": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/feed\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"promo\\\":true\", \"\\\"promo\\\":false\")]) }",
-    "66": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/list\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"items\\\":\\\\[.+\\\\]\", \"\\\"items\\\":[]\")]) }",
-    "67": "BodyRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"debug\\\":true\", \"\\\"debug\\\":false\")]) }",
-    "68": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/feed\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\"del(.data.promo)\") }",
-    "69": "BodyRewriteDef { response: true, pattern: \"^http:\\\\/\\\\/[^?]+\\\\/resolve\\\\?host=(?:api|cdn)\\\\.a\\\\.test\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\".dns[]? |= (.ips = [] | .ttl = 86400)\") }",
-    "70": "BodyRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\".client.debug = false\") }",
-    "71": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/tabs\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\"jq-path=\\\"https://cdn.example.com/tabs.jq\\\"\") }"
+    "65": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/feed\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"promo\\\":true\", \"\\\"promo\\\":false\")]), any_size: false }",
+    "66": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/list\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"items\\\":\\\\[.+\\\\]\", \"\\\"items\\\":[]\")]), any_size: false }",
+    "67": "BodyRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\", conditions: HeadConditionsDef { request: None, response: None }, action: Replace([(\"\\\"debug\\\":true\", \"\\\"debug\\\":false\")]), any_size: false }",
+    "68": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/feed\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\"del(.data.promo)\"), any_size: false }",
+    "69": "BodyRewriteDef { response: true, pattern: \"^http:\\\\/\\\\/[^?]+\\\\/resolve\\\\?host=(?:api|cdn)\\\\.a\\\\.test\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\".dns[]? |= (.ips = [] | .ttl = 86400)\"), any_size: false }",
+    "70": "BodyRewriteDef { response: false, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\".client.debug = false\"), any_size: false }",
+    "71": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/tabs\", conditions: HeadConditionsDef { request: None, response: None }, action: Jq(\"jq-path=\\\"https://cdn.example.com/tabs.jq\\\"\"), any_size: false }"
   },
   "map-local": {
     "74": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/empty\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"{}\", status: 200, header: {\"content-type\": \"application/json\"}, content_type: \"text/plain; charset=utf-8\", request: false }",
@@ -107,13 +107,13 @@
   },
   "request-body-mock": {},
   "script": {
-    "81": "ScriptDef { name: \"sample.response\", path: \"https://cdn.example.com/response.js\", kind: HttpResponse, pattern: Some(\"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/(feed|list)\\\\?\"), conditions: HeadConditionsDef { request: None, response: None }, requires_body: true, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: None, argument: Some(String(\"region=US&feed=true\")) }",
-    "82": "ScriptDef { name: \"sample.request\", path: \"https://cdn.example.com/request.js\", kind: HttpRequest, pattern: Some(\"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\"), conditions: HeadConditionsDef { request: None, response: None }, requires_body: true, body_mode: Binary, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: Some(10.0), argument: None }",
-    "83": "ScriptDef { name: \"sample.cron\", path: \"https://cdn.example.com/cron.js\", kind: Cron, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, cronexp: \"0 8 * * *\", event: \"\", timeout: Some(120.0), argument: None }",
-    "84": "ScriptDef { name: \"sample.event\", path: \"https://cdn.example.com/network.js\", kind: Event, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"network-changed\", timeout: None, argument: None }",
-    "85": "ScriptDef { name: \"sample.dns\", path: \"https://cdn.example.com/dns.js\", kind: Dns, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: None, argument: None }",
-    "86": "ScriptDef { name: \"sample.generic\", path: \"https://cdn.example.com/generic.js\", kind: Generic, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: None, argument: None }",
-    "87": "ScriptDef { name: \"sample.rule\", path: \"https://cdn.example.com/rule.js\", kind: Rule, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: None, argument: None }"
+    "81": "ScriptDef { name: \"sample.response\", path: \"https://cdn.example.com/response.js\", kind: HttpResponse, pattern: Some(\"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/(feed|list)\\\\?\"), conditions: HeadConditionsDef { request: None, response: None }, requires_body: true, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"\", timeout: None, argument: Some(String(\"region=US&feed=true\")), permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "82": "ScriptDef { name: \"sample.request\", path: \"https://cdn.example.com/request.js\", kind: HttpRequest, pattern: Some(\"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/post\"), conditions: HeadConditionsDef { request: None, response: None }, requires_body: true, body_mode: Binary, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"\", timeout: Some(10.0), argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "83": "ScriptDef { name: \"sample.cron\", path: \"https://cdn.example.com/cron.js\", kind: Cron, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"0 8 * * *\", event: \"\", timeout: Some(120.0), argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "84": "ScriptDef { name: \"sample.event\", path: \"https://cdn.example.com/network.js\", kind: Event, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"network-changed\", timeout: None, argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "85": "ScriptDef { name: \"sample.dns\", path: \"https://cdn.example.com/dns.js\", kind: Dns, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"\", timeout: None, argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "86": "ScriptDef { name: \"sample.generic\", path: \"https://cdn.example.com/generic.js\", kind: Generic, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"\", timeout: None, argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }",
+    "87": "ScriptDef { name: \"sample.rule\", path: \"https://cdn.example.com/rule.js\", kind: Rule, pattern: None, conditions: HeadConditionsDef { request: None, response: None }, requires_body: false, body_mode: Text, full_header: false, max_size: 0, any_size: false, cronexp: \"\", event: \"\", timeout: None, argument: None, permissions: ModulePermissions { network: true, destination: true, storage: true, notification: true } }"
   },
   "rules": {
     "25": "DOMAIN,track.a.test => REJECT",
@@ -124,7 +124,7 @@
     "30": "RULE-SET,mitm-01fbcbb9e985 => <PROXY>",
     "31": "AND,((DOMAIN-KEYWORD,-ad-),(DOMAIN-SUFFIX,img.a.test)) => REJECT",
     "32": "OR,((DOMAIN-SUFFIX,stun.a.test),(DST-PORT,3478)) => REJECT-NO-DROP",
-    "33": "AND,((DOMAIN-SUFFIX,video.a.test),(NETWORK,UDP)) => REJECT",
+    "33": "AND,((DOMAIN-SUFFIX,video.a.test),(PROTOCOL,UDP)) => REJECT",
     "34": "IP-CIDR,198.51.100.0/24 => REJECT no-resolve",
     "35": "IP-CIDR6,2001:db8::/32 => REJECT-DROP",
     "36": "DST-PORT,4480 => REJECT-NO-DROP",

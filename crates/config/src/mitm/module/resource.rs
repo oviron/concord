@@ -2,19 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
-
-use super::{IgnoreReason, ResourceKind};
-
-/// A remote file the module's definitions read. Until it is stored they name it by its URL:
-/// `ScriptDef::path` and `MapLocalDef::data` hold the URL, which the store maps to its file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ResourceDef {
-    pub url: String,
-    pub kind: ResourceKind,
-    /// The lines that read it.
-    pub lines: Vec<u32>,
-}
+use super::{IgnoreReason, ResourceDef, ResourceKind};
 
 /// A script a module carries in its text, which the engine writes into the resources
 /// directory under `file`, the name its content gives, before a line reads it.
@@ -33,7 +21,8 @@ pub(crate) fn is_url(text: &str) -> bool {
 }
 
 /// Where a path a line names is read from: the URL as it is, or the file the host attached
-/// for a relative path.
+/// for a relative path. `ScriptDef::path` and `MapLocalDef::data` hold the URL until the file is
+/// stored.
 pub(super) fn locate(
     path: &str,
     kind: ResourceKind,

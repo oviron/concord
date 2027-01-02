@@ -232,6 +232,7 @@ impl ControlService for Mock {
         Ok(Subscription::new(
             Some(ConnectionSnapshot {
                 connections: vec![],
+                counters: vec![],
                 more: None,
             }),
             self.subscription(&self.deltas),

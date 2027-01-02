@@ -53,16 +53,18 @@ use super::text::shown_start;
 use super::{Items, MitmDef, MitmLine, Read};
 use crate::report::Platform;
 
-pub use arguments::{ArgumentDef, ArgumentKind};
 pub use concord_proto::types::{
-    MitmIgnoreReason as IgnoreReason, MitmModuleFormat as ModuleFormat,
-    MitmModuleMeta as ModuleMeta, MitmModuleOff as ModuleOff, MitmResourceKind as ResourceKind,
+    MitmArgumentKind as ArgumentKind, MitmIgnoreReason as IgnoreReason, MitmListEdit as ListEdit,
+    MitmModuleArgument as ArgumentDef, MitmModuleFormat as ModuleFormat,
+    MitmModuleInlineRule as InlineRule, MitmModuleMeta as ModuleMeta, MitmModuleOff as ModuleOff,
+    MitmModuleResource as ResourceDef, MitmResourceKind as ResourceKind,
+    MitmRuleProviderKind as ProviderKind,
 };
-pub use network::{DomainEntry, ListEdit, NetworkDef};
+pub use network::{DomainEntry, NetworkDef, merged_edits};
 pub use requirement::Environment;
+pub use resource::InlineFile;
 pub(crate) use resource::is_url;
-pub use resource::{InlineFile, ResourceDef};
-pub use rule::{InlineRule, ModuleRule, Policy, ProviderKind, RuleSetDef, RuleSetSource};
+pub use rule::{ModuleRule, Policy, RuleSetDef, RuleSetSource};
 
 const MODULE_LIMIT: u64 = DEFAULT_RESOURCE_LIMIT;
 const IOS_MODULE_LIMIT: u64 = 8 << 20;

@@ -2,6 +2,7 @@
 //!
 //! A fake owns every task it starts. Dropping it ends them, and panics if one of them panicked.
 
+mod acme;
 mod control;
 mod env;
 mod relay;
@@ -15,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+pub use acme::{CA_HOST, FakeCa, Manner, served};
 pub use control::{Device, FakeControl};
 pub use env::TestEnv;
 pub use relay::FakeRelay;

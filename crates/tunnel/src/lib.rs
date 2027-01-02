@@ -6,6 +6,7 @@ mod fixed;
 mod flow;
 mod inner;
 mod metered;
+mod opening;
 mod route;
 mod runtime;
 mod smart;
@@ -19,8 +20,8 @@ mod usage;
 
 use concord_common::intercept;
 
+pub use concord_common::intercept::MatchedRule;
 pub use dns_upstream::DnsUpstreams;
-pub use route::MatchedRule;
 pub use runtime::Parts as RuntimeParts;
 pub use runtime::{LiveOptions, RouteMatch, Runtime, Tunnel, TunnelStatus};
 pub use table::{ConnTable, Registration, Tracked};

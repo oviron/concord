@@ -6,7 +6,7 @@ use concord_common::{DialEnv, Outbound, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_net::Sockets;
 use concord_platform::{HomeDir, Platform};
-use concord_tailscale::NodeConfig;
+use concord_tailscale::{HttpsAccess, NodeConfig};
 use concord_tls::TrustStore;
 
 use crate::launch::{Attempt, AttemptExit};
@@ -59,14 +59,14 @@ pub(crate) struct StartConfig {
 }
 
 impl StartConfig {
-    fn new(spec: &TailscaleSpec, gen_env: GenerationEnv) -> Self {
+    fn new(spec: &TailscaleSpec, gen_env: GenerationEnv, https: HttpsAccess) -> Self {
         let NodeHost {
             home,
             trust,
             sockets,
         } = spec.host.clone();
         Self {
-            node: tailnet::node_config(spec.mesh_config(), spec.state_dir(), home),
+            node: tailnet::node_config(spec.mesh_config(), spec.state_dir(), home, https),
             env: NodeEnv::new(spec.via_proxy(), gen_env, trust, sockets),
         }
     }
@@ -144,6 +144,7 @@ pub(crate) struct StartTask {
     pub(crate) node_tasks: Tasks,
     pub(crate) starter: NodeStarter,
     pub(crate) receipts: DirReceipts,
+    pub(crate) https: HttpsAccess,
 }
 
 pub(crate) async fn run_start(task: StartTask) {
@@ -163,7 +164,7 @@ pub(crate) async fn run_start(task: StartTask) {
             return;
         }
     }
-    let config = StartConfig::new(&task.spec, task.gen_env.clone());
+    let config = StartConfig::new(&task.spec, task.gen_env.clone(), task.https);
     let start = Start {
         gen_env: task.gen_env,
         slot: task.spec.slot().clone(),

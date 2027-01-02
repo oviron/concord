@@ -7,7 +7,7 @@ use concord_common::sync::lock;
 use concord_common::{BoxStream, NodeDialer, PacketSession, Tasks};
 use tokio::sync::mpsc;
 
-use super::super::transport::{Carrier, WireFactory};
+use super::super::transport::{Breaker, Carrier, WireFactory};
 use super::*;
 use crate::stack::net::StackTunnel as _;
 use crate::testing::{Tracked, capture_errors, test_tasks};
@@ -104,7 +104,7 @@ async fn memory_pair(
             Carrier::Session(server_wire),
             Default::default(),
             None,
-            Default::default(),
+            Arc::new(Breaker::new(wired.driver)),
             1408,
         ))
         .with_ip_pair(wired.send, wired.recv)

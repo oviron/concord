@@ -27,8 +27,8 @@ use tokio_util::sync::CancellationToken;
 use crate::dns_upstream::DnsUpstreams;
 use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::inner;
-use crate::intercept::{ConnInterceptor, UpstreamDialer};
-use crate::route::{MatchedRule, matched_rule, route};
+use crate::intercept::{ConnInterceptor, MatchedRule, UpstreamDialer};
+use crate::route::{matched_rule, route};
 use crate::sniff::Dispatcher;
 use crate::table::ConnTable;
 use crate::tcp;
@@ -120,6 +120,15 @@ impl Runtime {
     /// The core's own flows stay open: what the next config downloads goes through this one.
     pub(crate) fn refuses(&self, kind: InboundKind) -> bool {
         self.refuse_all && kind != InboundKind::Inner
+    }
+
+    /// Whether a module's rule could match `flow` by a name it does not have.
+    pub(crate) fn wants_module_name(&self, flow: &FlowState) -> bool {
+        self.program.modules_match_names()
+            && flow.host.is_none()
+            && flow.special_proxy.is_none()
+            && flow.special_rules.is_none()
+            && self.live().mode == TunnelMode::Rule
     }
 
     pub(crate) fn live(&self) -> LiveOptions {
@@ -496,6 +505,7 @@ impl Tunnel {
             mesh_use: MeshUse::Allowed,
             live: runtime.live(),
             lookup: None,
+            carries: None,
         }
     }
 }

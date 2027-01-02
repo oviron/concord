@@ -75,10 +75,11 @@ impl Control {
         &self,
         params: ProxyStatesParams,
     ) -> Result<ProxyStates, ApiError> {
+        let most = params.history.map_or(usize::MAX, |most| most as usize);
         Ok(ProxyStates {
             proxies: self
                 .engine
-                .node_states(params.names.as_deref())
+                .node_states(params.names.as_deref(), most)
                 .into_iter()
                 .map(convert::proxy_state)
                 .collect(),

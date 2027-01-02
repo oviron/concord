@@ -111,6 +111,7 @@ impl Plan {
                     .iter()
                     .filter(|case| {
                         !matches!(case.name, "vless-reality-vision" | "wireguard")
+                            && !cases::enters_by_http(**case)
                             && !cases::is_mitm(**case)
                             && !cases::needs_more(**case)
                     })
@@ -118,7 +119,7 @@ impl Plan {
                     .collect(),
                 workloads: Workload::ALL
                     .into_iter()
-                    .filter(|w| !w.needs_mitm() && !w.on_request())
+                    .filter(|w| !w.needs_mitm() && !w.needs_http_entry() && !w.on_request())
                     .collect(),
                 rounds: 5,
                 warmup: Duration::from_secs(1),
@@ -151,6 +152,30 @@ impl Plan {
         }
     }
 
+    /// The workloads that run on `case` itself; `large` has a profile of its own.
+    pub fn workloads_of(&self, case: Spec) -> Vec<Workload> {
+        let background_udp = self.background.is_some_and(Workload::needs_udp);
+        self.workloads
+            .iter()
+            .copied()
+            .filter(|w| w.per_case() && (!(w.needs_udp() || background_udp) || case.udp))
+            .filter(|w| !w.needs_mitm() || cases::is_mitm(case))
+            .filter(|w| !w.needs_http_entry() || cases::enters_by_http(case))
+            .collect()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.tun && self.cases.iter().any(|c| cases::enters_by_http(*c)) {
+            return Err("direct-http enters by the HTTP proxy: run it without --tun".into());
+        }
+        let runs = self.workloads.contains(&Workload::Large)
+            || self.cases.iter().any(|c| !self.workloads_of(*c).is_empty());
+        if !runs {
+            return Err("none of the workloads runs on any of the cases; see `list`".into());
+        }
+        Ok(())
+    }
+
     pub fn estimate(&self, cores: usize) -> Duration {
         let stream = self.warmup + self.duration + self.gap + Duration::from_millis(300);
         let mut per_case = Duration::ZERO;
@@ -161,7 +186,9 @@ impl Plan {
                 Workload::Idle => Duration::from_secs(8),
                 Workload::Quiet => self.duration + Duration::from_secs(2),
                 Workload::Large => Duration::from_secs(15),
-                Workload::TcpCrr | Workload::MitmCrr => Duration::from_secs(3),
+                Workload::TcpCrr | Workload::MitmCrr | Workload::ForwardCrr => {
+                    Duration::from_secs(3)
+                }
                 Workload::PageLoad => stream + Duration::from_secs(3),
                 _ => stream,
             };
@@ -184,6 +211,35 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan(case: &str, workload: Workload) -> Plan {
+        Plan {
+            cases: vec![cases::find(case).unwrap()],
+            workloads: vec![workload],
+            ..Plan::tier(Tier::Quick)
+        }
+    }
+
+    #[test]
+    fn a_plan_that_runs_nothing_is_refused() {
+        let refused = |case, workload| plan(case, workload).check().is_err();
+        assert!(refused("direct", Workload::ForwardRr));
+        assert!(refused("direct", Workload::MitmRr));
+        assert!(refused("direct-http", Workload::UdpRr));
+        assert!(!refused("direct-http", Workload::ForwardRr));
+        assert!(!refused("direct-http", Workload::Large));
+    }
+
+    #[test]
+    fn the_http_entry_is_refused_with_a_tun() {
+        let refused = |case| {
+            let mut plan = plan(case, Workload::TcpRr);
+            plan.tun = true;
+            plan.check().is_err()
+        };
+        assert!(refused("direct-http"));
+        assert!(!refused("direct"));
+    }
 
     #[test]
     fn the_tiers_keep_their_workloads() {

@@ -18,7 +18,9 @@ const EMPTY_IOVEC: libc::iovec = libc::iovec {
 };
 
 const SYSPROTO_CONTROL: libc::c_int = 2;
+const UTUN_OPT_IFNAME: libc::c_int = 2;
 const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
+const UTUN_OPT_ENABLE_NETIF: libc::c_int = 20;
 const RECEIVE_BUFFER_TARGET: usize = 8_388_608;
 const RECEIVE_BUFFER_MINIMUM: usize = 1_048_576;
 const RECEIVE_BUFFER_DEFAULT: usize = 524_288;
@@ -70,6 +72,71 @@ pub(crate) fn getsockopt_int(
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+pub struct UtunInterface {
+    pub mtu: u32,
+    /// Packets the interface has taken from the descriptor.
+    pub taken: u64,
+}
+
+/// Whether the interface queues what is written to it until its netif ring is synced, as the one
+/// a packet tunnel provider gets does.
+pub fn utun_netif(fd: RawFd) -> bool {
+    getsockopt_int(fd, SYSPROTO_CONTROL, UTUN_OPT_ENABLE_NETIF).is_ok_and(|on| on != 0)
+}
+
+pub fn utun_index(fd: RawFd) -> io::Result<u32> {
+    let mut name = [0u8; libc::IFNAMSIZ];
+    let mut len = name.len() as libc::socklen_t;
+    // SAFETY: `name` and `len` outlive the calls, and the kernel ends the name within `len`.
+    let index = unsafe {
+        let out = name.as_mut_ptr().cast();
+        if libc::getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, out, &mut len) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        libc::if_nametoindex(name.as_ptr().cast())
+    };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(index)
+}
+
+pub fn utun_interface(index: u32) -> io::Result<UtunInterface> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::AF_ROUTE,
+        0,
+        libc::AF_UNSPEC,
+        libc::NET_RT_IFLIST2,
+        index as libc::c_int,
+    ];
+    let mut answer = [0u64; 512];
+    let mut len = size_of_val(&answer);
+    // SAFETY: `len` is the size of `answer`, which the kernel fills up to it.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            answer.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len < size_of::<libc::if_msghdr2>() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    // SAFETY: the answer starts with this header, and every bit pattern is one.
+    let header: libc::if_msghdr2 = unsafe { ptr::read_unaligned(answer.as_ptr().cast()) };
+    Ok(UtunInterface {
+        mtu: header.ifm_data.ifi_mtu,
+        taken: header.ifm_data.ifi_ipackets,
+    })
 }
 
 /// Strips utun's family prefix; `lens` gets 0 for a packet that did not fit its buffer.

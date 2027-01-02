@@ -7,7 +7,7 @@ use super::*;
 use crate::intercept::{ConnInterceptor, InterceptFlow, Offer};
 use crate::runtime::{LiveOptions, Runtime, Tunnel};
 use crate::sniff::testdata::QUIC_NGINX;
-use crate::sniff::{Dispatcher, DispatcherConfig};
+use crate::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
 
 const ADDRESS: &str = "192.0.2.1";
 const SNI: &str = "quic.nginx.org";
@@ -56,17 +56,29 @@ struct Rig {
     runtime: Arc<Runtime>,
     blocker: Arc<Blocker>,
     reply: Arc<dyn UdpReply>,
+    port: u16,
 }
 
 impl Rig {
     fn new(listed: &'static str, reads: bool, sniffer: Dispatcher) -> Rig {
+        Rig::with_module("", listed, reads, sniffer)
+    }
+
+    /// The rules in force are that of the module, if any, then the profile's two.
+    fn with_module(rule: &str, listed: &'static str, reads: bool, sniffer: Dispatcher) -> Rig {
         let (tunnel, inner) = inner();
         let outbound = GateOutbound::arc(false, []);
         // A forwarded flow is sent to the name it was sniffed as, which must not be looked up
         // on the network.
-        let profile = profile_of(&format!(
-            "hosts: {{{SNI}: {ADDRESS}}}\nrules: ['DOMAIN,{SNI},DIRECT', 'MATCH,DIRECT']"
-        ));
+        let mut yaml = format!(
+            "hosts: {{{SNI}: {ADDRESS}}}\nrules: ['DOMAIN,{SNI},DIRECT', 'MATCH,DIRECT']\n"
+        );
+        if !rule.is_empty() {
+            yaml.push_str(&format!(
+                "mitm:\n  enable: true\n  modules:\n    - name: ads\n      text: \"[Rule]\\n{rule}\"\n"
+            ));
+        }
+        let profile = profile_of(&yaml);
         let runtime =
             test_runtime_with_profile(&tunnel, &inner, outbound.clone(), sniffer, profile);
         runtime.program.set_stats_enabled(true);
@@ -87,6 +99,7 @@ impl Rig {
             runtime,
             blocker,
             reply: Arc::new(Client::default()),
+            port: 443,
         }
     }
 
@@ -97,7 +110,7 @@ impl Rig {
                 inbound: &inbound,
                 src: source(),
                 conn: 0,
-                dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
+                dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), self.port)),
                 dscp: 0,
             };
             handle(
@@ -107,6 +120,13 @@ impl Rig {
                 &self.reply,
             );
         }
+    }
+
+    fn matched(&self) -> Vec<usize> {
+        let hits = self.runtime.program.rules_activity();
+        (0..hits.len())
+            .filter(|at| hits[*at].hit_count > 0)
+            .collect()
     }
 
     fn dials(&self) -> usize {
@@ -274,4 +294,69 @@ async fn quic_whose_server_name_does_not_come_goes_on_after_300_ms() {
         1,
         "not a QUIC handshake, so nothing to wait for"
     );
+}
+
+const NAMED: &str = "DOMAIN-SUFFIX,nginx.org,REJECT";
+const OTHER: &str = "DOMAIN-SUFFIX,other.test,REJECT";
+
+fn sniffing_quic(enable: bool, port: u16) -> Dispatcher {
+    Dispatcher::new(DispatcherConfig {
+        enable,
+        parse_pure_ip: true,
+        sniffers: vec![SnifferEntry {
+            kind: SnifferKind::Quic,
+            ports: vec![(port, port)],
+            override_dest: false,
+        }],
+        ..DispatcherConfig::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quic_name_is_read_for_modules_whatever_the_profile_sniffs() {
+    let hello = client_hello();
+    let cases: [(fn() -> Dispatcher, usize); 4] = [
+        (unsniffed, 2),
+        (|| sniffing_quic(false, 443), 2),
+        (|| sniffing_quic(true, 8443), 2),
+        (|| sniffing_quic(true, 443), 1),
+    ];
+    for (case, (sniffer, own)) in cases.into_iter().enumerate() {
+        let rig = Rig::with_module(NAMED, "unlisted.test", false, sniffer());
+        rig.run(&[&hello]).await;
+        assert_eq!(rig.matched(), [0], "case {case}");
+
+        let rig = Rig::with_module(OTHER, "unlisted.test", false, sniffer());
+        rig.run(&[&hello]).await;
+        assert_eq!((rig.matched(), rig.dials()), (vec![own], 1), "case {case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quic_name_read_for_modules_also_serves_the_interceptor() {
+    let hello = client_hello();
+    for port in [443, 8443] {
+        let mut rig = Rig::with_module(OTHER, SNI, true, unsniffed());
+        rig.port = port;
+        let seen = rig.run(&[&hello]).await;
+        let asked = vec![(ADDRESS.to_string(), false), (SNI.to_string(), false)];
+        assert_eq!((seen.asked, seen.dials), (asked, 0), "port {port}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quic_name_that_does_not_come_is_waited_for_once_for_modules_alone() {
+    let hello = client_hello();
+    let tick = Duration::from_millis(5);
+    for (sniffer, again) in [
+        (unsniffed(), Duration::ZERO),
+        (sniffing_quic(true, 443), SERVER_NAME_WAIT),
+    ] {
+        let rig = Rig::with_module(OTHER, SNI, true, sniffer);
+        rig.send(&hello[..1]);
+        sleep(QUIC_WAIT + again - tick).await;
+        assert_eq!(rig.dials(), 0, "{again:?}");
+        sleep(tick * 2).await;
+        assert_eq!((rig.matched(), rig.dials()), (vec![2], 1), "{again:?}");
+    }
 }

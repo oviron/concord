@@ -35,7 +35,8 @@ pub(crate) fn no_reply<S, const N: usize>(inner: S) -> HeadRead<S, ReplyHead<N>>
     HeadRead::new(inner, ReplyHead::Done)
 }
 
-fn poll_some<R: AsyncRead + Unpin + ?Sized>(
+/// Some bytes for `out`; the end of the stream is an unexpected one.
+pub(crate) fn poll_some<R: AsyncRead + Unpin + ?Sized>(
     inner: &mut R,
     cx: &mut Context<'_>,
     out: &mut [u8],

@@ -2,6 +2,7 @@
 //! profile takes them from the profile; one that a host drives takes them from the host's
 //! request and from nothing else.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use concord_common::mesh::InboundPorts;
@@ -73,14 +74,17 @@ impl Source<'_> {
 /// core itself, as a client on loopback. Every commit asks it of what it puts in force: an
 /// apply of its candidate, a patch of the config it makes, and both of the controller address
 /// that stands once they commit. A start asks it of the system proxy's address it brings.
+///
+/// Returns the TCP ports so held. The node's HTTPS, which the host permits at any time, leads to
+/// none of them either, but closes instead: its target is no part of a config to refuse.
 pub(super) fn refuse_own_ports(
     applied: &Applied,
     controller: &str,
     system_proxy: Option<SocketAddr>,
-) -> Result<(), Failure> {
+) -> Result<BTreeSet<u16>, Failure> {
     let listed = &applied.peer_ports;
-    if listed.is_empty() || applied.mesh.is_none() {
-        return Ok(());
+    if applied.mesh.is_none() {
+        return Ok(BTreeSet::new());
     }
     let spec = listen_spec(&applied.general);
     let mut listeners = applied.inbounds.listeners.clone();
@@ -100,7 +104,7 @@ pub(super) fn refuse_own_ports(
     };
     held.extend(named("dns.listen", &applied.dns_listen, true));
     held.extend(named("external-controller", controller, false));
-    for holder in held {
+    for holder in &held {
         let protocol = if holder.tcp && listed.tcp.contains(&holder.port) {
             "tcp"
         } else if holder.udp && listed.udp.contains(&holder.port) {
@@ -113,5 +117,6 @@ pub(super) fn refuse_own_ports(
             holder.port, holder.label
         ))));
     }
-    Ok(())
+    let tcp = held.iter().filter(|holder| holder.tcp);
+    Ok(tcp.map(|holder| holder.port).collect())
 }

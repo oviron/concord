@@ -200,6 +200,7 @@ impl Rig {
         let env = MitmEnv {
             ceilings: None,
             memory: None,
+            reclaims_memory: false,
             home,
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),

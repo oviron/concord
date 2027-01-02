@@ -278,13 +278,15 @@ impl<'a> Fields<'a> {
         self.lookup_present(key).filter(|value| !value.is_null())
     }
 
-    fn lookup_present(&self, key: &str) -> Option<&'a Value> {
+    /// The exact spelling wins wherever it stands, as in mihomo. Whoever sets a key of a map it did
+    /// not write, as `concord-compose` does a provider's `path`, needs it to.
+    fn lookup_present(&self, exact: &str) -> Option<&'a Value> {
         let lowered;
-        let key = if key.bytes().any(|b| b.is_ascii_uppercase()) {
-            lowered = key.to_ascii_lowercase();
+        let key = if exact.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = exact.to_ascii_lowercase();
             lowered.as_str()
         } else {
-            key
+            exact
         };
         #[cfg(test)]
         crate::config_doc_tests::note_read(&self.path, key);
@@ -292,7 +294,7 @@ impl<'a> Fields<'a> {
             None => self.map.get(key),
             Some(folded) => folded.get(key).map(|field| {
                 field.read.set(true);
-                field.value
+                self.map.get(exact).unwrap_or(field.value)
             }),
         }
     }
@@ -300,14 +302,7 @@ impl<'a> Fields<'a> {
     /// Whether mihomo's YAML decoder refuses the profile for what `key` holds. It matches a key
     /// only as spelled and skips a null list element.
     pub(crate) fn mihomo_refuses(&self, key: &str, expected: MihomoType) -> bool {
-        let value = match &self.folded {
-            None => self.map.get(key),
-            Some(folded) => folded
-                .get(key)
-                .filter(|field| field.original == key)
-                .map(|field| field.value),
-        };
-        let Some(value) = value.filter(|value| !value.is_null()) else {
+        let Some(value) = self.map.get(key).filter(|value| !value.is_null()) else {
             return false;
         };
         let list = |element: &dyn Fn(&Value) -> bool| match value {

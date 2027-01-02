@@ -728,8 +728,9 @@ proxies:
     reality-opts:
       public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
       short-id: "0123456789abcdef"
-      # Offer the post-quantum key exchange.
-      support-x25519mlkem768: false
+      # Offer the post-quantum key exchange, with the fingerprints that do: chrome, firefox and safari.
+      # Set false for an old server that does not know it.
+      support-x25519mlkem768: true
       # The Xray version the client names to the server, `x.y.z`; unset names 26.12.31. A server
       # refuses versions under its `minClientVer` or over its `maxClientVer`.
       #client-version: "26.12.31"
@@ -1929,6 +1930,11 @@ rules:
   - IN-USER,alice/bob,Proxy
   - IN-NAME,mixed,Proxy                         # the name of a listener
 
+  # --- By what the flow carries; not in mihomo, see compatibility.md#routing ---
+  # HTTP, HTTPS, QUIC, STUN, TCP or UDP; DOH, DOH3, DOQ, DOT or DNS for the core's own DNS queries.
+  - PROTOCOL,STUN,DIRECT
+  - AND,((DOMAIN,video.example.com),(PROTOCOL,QUIC)),REJECT
+
   # --- By HTTP request; not in mihomo, see compatibility.md#routing ---
   - URL-REGEX,^http://example\.com/ads,REJECT
   - USER-AGENT,Example*,DIRECT
@@ -2610,6 +2616,12 @@ mitm:
   #    attachments: {scripts/example.js: example.js}
   #    # User-Agent for what it downloads, instead of `global-ua`.
   #    user-agent: Example/1.0
+  #    # What it may do. Everything, unless set to false here.
+  #    permissions:
+  #      network: true       # its scripts send requests of their own
+  #      destination: true   # it sends requests to another host than they were for
+  #      storage: true       # its scripts read and write stored data
+  #      notification: true  # its scripts post notifications
   #  - name: Written here
   #    text: |
   #      [URL Rewrite]

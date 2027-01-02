@@ -177,7 +177,7 @@ pub(crate) struct Hello<'a> {
     mlkem: Option<DecapsulationKey>,
 }
 
-impl<'a> Hello<'a> {
+impl Hello<'_> {
     #[cfg(test)]
     pub(crate) fn message(&self) -> &[u8] {
         &self.message
@@ -204,7 +204,7 @@ impl<'a> Hello<'a> {
 
     /// Reads the server's answer to this `Hello`, which the caller has sent, up to its Finished,
     /// authenticating against the context and server name bound into this `Hello`.
-    pub(crate) async fn handshake(self, mut io: RecordIo<BoxStream>) -> io::Result<Handshake<'a>> {
+    pub(crate) async fn handshake(self, mut io: RecordIo<BoxStream>) -> io::Result<Handshake> {
         let Self {
             core,
             name,
@@ -265,7 +265,6 @@ impl<'a> Hello<'a> {
         let outcome = core.authenticate_client(&flight, &server_hello_raw, auth, name)?;
         Ok(Handshake {
             io,
-            name,
             suite,
             hash,
             secrets,
@@ -277,7 +276,7 @@ impl<'a> Hello<'a> {
     }
 
     /// Sends this `Hello`, reads and verifies the server flight, and sends the client's Finished.
-    pub(super) async fn finish(self, io: BoxStream) -> io::Result<Handshake<'a>> {
+    pub(super) async fn finish(self, io: BoxStream) -> io::Result<Handshake> {
         let mut io = RecordIo::new(io);
         io.write_all(&self.record()?).await?;
         io.flush().await?;
@@ -293,9 +292,8 @@ impl<'a> Hello<'a> {
 }
 
 /// A handshake read up to the server's Finished, with the client's Finished still to send.
-pub(crate) struct Handshake<'a> {
+pub(crate) struct Handshake {
     pub(crate) io: RecordIo<BoxStream>,
-    pub(super) name: &'a ServerName<'static>,
     pub(crate) suite: Suite,
     pub(crate) hash: Hash,
     pub(crate) secrets: HandshakeSecrets,
@@ -305,7 +303,7 @@ pub(crate) struct Handshake<'a> {
     pub(super) outcome: ClientAuthOutcome,
 }
 
-impl Handshake<'_> {
+impl Handshake {
     pub(crate) fn client_finished(&self) -> Vec<u8> {
         finished_message(self.hash, &self.secrets.client, &self.transcript)
     }

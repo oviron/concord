@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::flow::FlowState;
 use crate::intercept::{
-    ConnTag, DialFailure, HeldConn, InterceptFlow, Route, RouteDecision, RoutePlan, RuleLabel,
+    ConnTag, DialFailure, HeldConn, InterceptFlow, MatchedRule, Route, RouteDecision, RoutePlan,
     Upstream, UpstreamDialer, UpstreamRequest,
 };
 use crate::metered::Metered;
@@ -22,14 +22,6 @@ pub(crate) struct TunnelUpstream {
     pub inner: Weak<Inner>,
 }
 
-fn label_of(decision: &Decision) -> Option<RuleLabel> {
-    decision.rule.as_ref().map(|rule| RuleLabel {
-        name: rule.type_name.clone(),
-        payload: rule.payload.clone(),
-        index: rule.index,
-    })
-}
-
 impl From<FailedDial> for DialFailure {
     fn from(failed: FailedDial) -> Self {
         let outermost = failed
@@ -38,7 +30,7 @@ impl From<FailedDial> for DialFailure {
             .and_then(|decision| decision.chain.last().cloned());
         DialFailure {
             chain: outermost.into_iter().collect(),
-            rule: failed.decision.as_deref().and_then(label_of),
+            rule: failed.decision.and_then(|decision| decision.rule.clone()),
             error: failed.error,
             record: None,
         }
@@ -131,7 +123,7 @@ impl RoutePlan for Plan {
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {
             chain: decision.chain.to_vec(),
-            rule: label_of(&decision),
+            rule: decision.rule.clone(),
             error: closed_while_dialing(),
             record: None,
         };
@@ -140,7 +132,7 @@ impl RoutePlan for Plan {
                 return Err(all_closed());
             }
             let conn = ConnTag::of(&record);
-            let registration = inner.table.prepare(record, 0);
+            let registration = inner.table.prepare(record);
             let held = Held {
                 table: inner.table.clone(),
                 tracked: registration.tracked().clone(),
@@ -199,7 +191,7 @@ impl UpstreamDialer for TunnelUpstream {
         flow.retry = request.retry;
         let decision = route_traced(&runtime, &mut flow, &runtime.live()).await?;
         let chain = Arc::from(decision.chain.clone());
-        let rule = label_of(&decision);
+        let rule = decision.rule.clone();
         let http_pending = decision.http_pending;
         let decision = match decision.reject() {
             Some(reject) => {
@@ -230,12 +222,12 @@ impl UpstreamDialer for TunnelUpstream {
         &self,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        rule: Option<&RuleLabel>,
+        rule: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>> {
         let inner = self.inner.upgrade()?;
         let meta = FlowState::of_intercept(flow).conn_meta(String::new());
         let (name, payload) = match rule {
-            Some(rule) => (rule.name.clone(), rule.payload.clone()),
+            Some(rule) => (rule.type_name.clone(), rule.payload.clone()),
             None => (Arc::from(""), Arc::from("")),
         };
         let mut record = ConnRecord::new(meta, chain.into(), Box::new([]), name, payload, false, 0);
@@ -245,7 +237,7 @@ impl UpstreamDialer for TunnelUpstream {
         let record = Arc::new(record);
         let _ = record.decryption.set(Decryption::Decrypted);
         let conn = ConnTag::of(&record);
-        drop(inner.table.register(record, 0));
+        drop(inner.table.register(record));
         Some(conn)
     }
 
@@ -374,6 +366,46 @@ mod tests {
         let listed = tunnel.upstream_dialer().record_closed(&flow, &[], None);
         assert!(listed.is_some());
         assert_eq!(*lock(&ended.0), [Box::<[u64]>::from([7, 9])]);
+    }
+
+    #[tokio::test]
+    async fn a_decrypted_request_matches_the_protocol_its_flow_carries() {
+        use concord_common::FlowProtocol::{Http, Https};
+        for (carries, rule) in [(Some(Https), 0), (Some(Http), 1), (None, 2)] {
+            let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+            let tunnel =
+                Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
+            let runtime = test_runtime_with_profile(
+                &tunnel,
+                tunnel.inner(),
+                GateOutbound::arc(false, []),
+                Dispatcher::new(DispatcherConfig::default()),
+                crate::udp::tests::lifecycle::profile_of(
+                    "rules: ['PROTOCOL,HTTPS,DIRECT', 'PROTOCOL,HTTP,DIRECT', 'MATCH,DIRECT']",
+                ),
+            );
+            runtime.program.set_stats_enabled(true);
+            tunnel.set_live(crate::runtime::LiveOptions::default());
+            let meta = FlowMeta {
+                dscp: 0,
+                network: concord_common::Network::Tcp,
+                inbound: InboundInfo::new(InboundKind::Socks5),
+                src: "10.0.0.1:40000".parse().unwrap(),
+                dst: Address::new("192.0.2.1", 443),
+            };
+            let mut flow = InterceptFlow::to_dst(meta, ConnTiming::default());
+            flow.carries = carries;
+            let request = UpstreamRequest {
+                flow,
+                hold: false,
+                retry: false,
+                http: None,
+            };
+            let _ = tunnel.upstream_dialer().dial(request).await;
+            let rules = runtime.program.rules_activity();
+            let matched = rules.iter().position(|rule| rule.hit_count > 0);
+            assert_eq!(matched, Some(rule), "{carries:?}");
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use concord_config::mitm::{ScriptKind, delegatable_regex, regex_source, relax};
@@ -330,9 +329,6 @@ struct CompiledIndexes {
     req_refs: Vec<ReqRuleRef>,
     resp_index: UrlIndex,
     resp_refs: Vec<RespRuleRef>,
-    rule_scripts: HashMap<Box<str>, usize>,
-    dns_scripts: HashMap<Box<str>, usize>,
-    event_scripts: HashMap<Box<str>, Vec<usize>>,
 }
 
 #[derive(Debug, Default)]
@@ -386,37 +382,14 @@ impl Rules {
             }
         }
 
-        let mut rule_scripts = HashMap::new();
-        let mut dns_scripts = HashMap::new();
-        let mut event_scripts: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-        for (i, script) in self.scripts.iter().enumerate() {
+        for (i, http) in self.scripts.iter().enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            match script.kind {
-                ScriptKind::HttpRequest => {
-                    req_refs.push(ReqRuleRef::Script(idx));
-                    req_patterns.push(script.pattern());
-                }
-                ScriptKind::HttpResponse => {
-                    resp_refs.push(RespRuleRef::Script(idx));
-                    resp_patterns.push(script.pattern());
-                }
-                ScriptKind::Rule => {
-                    rule_scripts
-                        .entry(Box::from(script.name.as_str()))
-                        .or_insert(i);
-                }
-                ScriptKind::Dns => {
-                    dns_scripts
-                        .entry(Box::from(script.name.as_str()))
-                        .or_insert(i);
-                }
-                ScriptKind::Event => {
-                    event_scripts
-                        .entry(Box::from(script.event.as_str()))
-                        .or_default()
-                        .push(i);
-                }
-                ScriptKind::Cron | ScriptKind::Generic => {}
+            if http.script.kind == ScriptKind::HttpResponse {
+                resp_refs.push(RespRuleRef::Script(idx));
+                resp_patterns.push(Some(&http.pattern));
+            } else {
+                req_refs.push(ReqRuleRef::Script(idx));
+                req_patterns.push(Some(&http.pattern));
             }
         }
 
@@ -428,9 +401,6 @@ impl Rules {
             req_refs,
             resp_index,
             resp_refs,
-            rule_scripts,
-            dns_scripts,
-            event_scripts,
         }
     }
 
@@ -495,8 +465,8 @@ impl Rules {
                     }
                 }
                 RespRuleRef::Script(idx) => {
-                    if let Some(script) = self.scripts.get(idx as usize)
-                        && script.matches_http(url, true)
+                    if let Some(http) = self.scripts.get(idx as usize)
+                        && http.pattern.is_match(url)
                     {
                         plan.needs_sent_headers = true;
                         plan.scripts.push(idx);
@@ -505,26 +475,5 @@ impl Rules {
             }
         }
         plan
-    }
-
-    pub(crate) fn script_by_name(
-        &self,
-        kind: ScriptKind,
-        name: &str,
-    ) -> Option<&std::sync::Arc<crate::script::Script>> {
-        let compiled = self.compiled();
-        let idx = match kind {
-            ScriptKind::Rule => compiled.rule_scripts.get(name).copied(),
-            ScriptKind::Dns => compiled.dns_scripts.get(name).copied(),
-            _ => None,
-        }?;
-        self.scripts.get(idx)
-    }
-
-    pub(crate) fn event_scripts(&self, event: &str) -> &[usize] {
-        self.compiled()
-            .event_scripts
-            .get(event)
-            .map_or(&[], Vec::as_slice)
     }
 }

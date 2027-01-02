@@ -159,15 +159,6 @@ pub struct Hosts {
     system: Option<SystemHosts>,
 }
 
-impl Default for Hosts {
-    fn default() -> Self {
-        Hosts {
-            trie: DomainTrie::new(),
-            system: None,
-        }
-    }
-}
-
 /// mihomo's `lan`: the host's addresses that are neither loopback nor link-local.
 fn lan_addrs() -> Vec<IpAddr> {
     let mut addrs = concord_platform::interface_addrs();

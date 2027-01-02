@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 pub use concord_config::mitm::MitmSection as RawConfig;
 use concord_config::mitm::text::quote;
-use concord_config::mitm::{HostEntryDef, Items, LineError, MitmDef, MitmLine, Read, ScriptDef};
+use concord_config::mitm::{
+    HostEntryDef, Items, LineError, MapLocalDef, MitmDef, MitmLine, Read, ScriptDef,
+};
 use concord_proto::types::MitmIssueKind;
 pub use concord_proto::types::{
     MitmIssue as Issue, MitmLineEntry as LineEntry, MitmValidateResult as Validation,
@@ -15,10 +17,12 @@ use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{HostCeilings, LimitError, Limits, Lowered, resolve_limits, script_slot_bytes};
 use crate::regexes::Regexes;
 use crate::rules::{
-    FileRecord, PreparedResources, ResourceDir, Rules, UsedFiles, compile_body_rewrite,
-    compile_header_rewrite, compile_map_local, compile_url_rewrite,
+    AppliedFiles, FileRecord, HttpScript, PreparedResources, Recipe, ResourceDir, RuleStore, Rules,
+    UsedFiles, compile_body_rewrite, compile_header_rewrite, compile_map_local,
+    compile_url_rewrite,
 };
-use crate::script::{CheckedScript, NewPrograms, ScriptHost};
+use crate::script::{CheckedScript, Matching, NewPrograms, ScriptHost, Scripts};
+use crate::shortage::{Room, script_heap};
 use crate::sources::{SourceList, sources_view};
 use crate::view::LineView;
 
@@ -26,6 +30,9 @@ pub struct ParseEnv {
     pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
     pub ceilings: Option<HostCeilings>,
+    /// See [crate::MitmEnv::reclaims_memory].
+    pub reclaims_memory: bool,
+    pub(crate) room: Arc<Room>,
     pub(crate) regexes: Arc<Regexes>,
 }
 
@@ -39,7 +46,8 @@ pub struct Config {
     pub auto_quic_block: bool,
     pub h2: bool,
     pub limits: Limits,
-    pub(crate) rules: Rules,
+    pub(crate) rules: RuleStore,
+    pub(crate) scripts: Arc<Scripts>,
     /// Plain HTTP on port 80 is read whatever its host while a rule can act on a request, as
     /// Surge's HTTP engine reads it without a hostname entry.
     pub(crate) plain_http: bool,
@@ -162,12 +170,12 @@ fn items<T>(read: &Items<T>, view: Option<LineView>) -> LineRead {
 fn compiled<D, R>(
     read: &Read<D>,
     compile: impl FnOnce(&D) -> Result<R, LineError>,
-    add: impl FnOnce(R) -> LineView,
+    add: impl FnOnce(R) -> Option<LineView>,
 ) -> LineRead {
     let (view, error, unread) = match read.as_ref().map(compile) {
         Err(err) => (None, Some(err.clone()), true),
         Ok(Err(err)) => (None, Some(err), false),
-        Ok(Ok(rule)) => (Some(add(rule)), None, false),
+        Ok(Ok(rule)) => (add(rule), None, false),
     };
     LineRead {
         view,
@@ -216,7 +224,8 @@ impl Config {
             auto_quic_block: def.auto_quic_block.unwrap_or(true),
             h2: def.h2,
             limits,
-            rules: Rules::default(),
+            rules: RuleStore::Resident(Arc::default()),
+            scripts: Arc::default(),
             plain_http: false,
             def: Arc::default(),
             resources: Arc::default(),
@@ -224,6 +233,7 @@ impl Config {
     }
 
     /// Puts each line of `def` in force, list by list, and hands it with how it read to `visit`.
+    /// Gives its rules, and for each of its scripts the line it comes from.
     fn add_lines(
         &mut self,
         def: &MitmDef,
@@ -232,7 +242,7 @@ impl Config {
         prepared: &PreparedResources,
         newly_compiled: &mut NewPrograms,
         visit: &mut Visit<'_>,
-    ) -> Resources {
+    ) -> (Rules, Vec<usize>, Resources) {
         each("hostname", &def.hostname, visit, |read, _| {
             read_hosts(&mut self.hosts, read)
         });
@@ -264,99 +274,19 @@ impl Config {
                 .iter()
                 .flat_map(|line| &line.read.items),
         );
-        let mut files = self.add_rules(def, prepared, &env.regexes, visit);
-        files.extend(self.add_scripts(
+        let (mut rules, mut files) = compile_rules(def, prepared, &env.regexes, true, visit);
+        let (http, script_lines, script_files) = self.add_scripts(
             &def.script,
             env,
             compile_limit,
             prepared,
             newly_compiled,
             visit,
-        ));
-        Resources {
-            dir: env.resources.path().to_path_buf(),
-            files,
-        }
-    }
-
-    fn add_rules(
-        &mut self,
-        def: &MitmDef,
-        prepared: &PreparedResources,
-        regexes: &Arc<Regexes>,
-        visit: &mut Visit<'_>,
-    ) -> Vec<FileRecord> {
-        let rules = &mut self.rules;
-        let mut files = UsedFiles::default();
-        each("url-rewrite", &def.url_rewrite, visit, |read, module| {
-            compiled(
-                read,
-                |def| compile_url_rewrite(def, regexes),
-                |mut rule| {
-                    rule.module = module.cloned();
-                    let view = rule.view();
-                    rules.url_rewrites.push(rule);
-                    view
-                },
-            )
-        });
-        each(
-            "header-rewrite",
-            &def.header_rewrite,
-            visit,
-            |read, module| {
-                compiled(
-                    read,
-                    |def| compile_header_rewrite(def, regexes),
-                    |mut rule| {
-                        rule.module = module.cloned();
-                        let view = rule.view();
-                        rules.header_rewrites.push(rule);
-                        view
-                    },
-                )
-            },
         );
-        each("body-rewrite", &def.body_rewrite, visit, |read, module| {
-            compiled(
-                read,
-                |def| compile_body_rewrite(def, prepared, &mut files, regexes),
-                |mut rule| {
-                    rule.module = module.cloned();
-                    let view = rule.view();
-                    rules.body_rewrites.push(Arc::new(rule));
-                    view
-                },
-            )
-        });
-        each("map-local", &def.map_local, visit, |read, module| {
-            compiled(
-                read,
-                |def| compile_map_local(def, prepared, &mut files, regexes),
-                |(mut rule, view)| {
-                    rule.module = module.cloned();
-                    rules.map_locals.push(rule);
-                    view
-                },
-            )
-        });
-        each(
-            "request-body-mock",
-            &def.request_body_mock,
-            visit,
-            |read, module| {
-                compiled(
-                    read,
-                    |def| compile_map_local(def, prepared, &mut files, regexes),
-                    |(mut rule, view)| {
-                        rule.module = module.cloned();
-                        rules.request_mocks.push(rule);
-                        view
-                    },
-                )
-            },
-        );
-        files.records
+        rules.scripts = http;
+        files.extend(script_files);
+        let dir = env.resources.path().to_path_buf();
+        (rules, script_lines, Resources { dir, files })
     }
 
     /// Checks every line before compiling any file, so that the files of the lines that pass
@@ -369,7 +299,7 @@ impl Config {
         prepared: &PreparedResources,
         newly_compiled: &mut NewPrograms,
         visit: &mut Visit<'_>,
-    ) -> Vec<FileRecord> {
+    ) -> (Vec<HttpScript>, Vec<usize>, Vec<FileRecord>) {
         let checked: Vec<_> = lines
             .iter()
             .map(|line| match &line.read {
@@ -380,11 +310,13 @@ impl Config {
         env.scripts.compile_ahead(
             checked.iter().flatten().map(CheckedScript::path),
             compile_limit,
+            env.room.left(),
             prepared,
             newly_compiled,
         );
-        let mut files = Vec::new();
-        for (line, checked) in lines.iter().zip(checked) {
+        let (mut scripts, mut http) = (Scripts::default(), Vec::new());
+        let (mut kept, mut files) = (Vec::new(), Vec::new());
+        for (at, (line, checked)) in lines.iter().zip(checked).enumerate() {
             let script = checked.and_then(|checked| {
                 checked
                     .compile(
@@ -397,10 +329,13 @@ impl Config {
                     .map_err(|err| (err, false))
             });
             let line_read = match script {
-                Ok(mut script) => {
+                Ok((mut script, matching)) => {
                     script.module = line.origin.clone();
-                    let view = script.view();
-                    self.rules.scripts.push(Arc::new(script));
+                    let view = script.view(&matching);
+                    let script = Arc::new(script);
+                    http.extend(HttpScript::new(&script, matching));
+                    scripts.push(script);
+                    kept.push(at);
                     LineRead {
                         view: Some(view),
                         error: None,
@@ -421,13 +356,120 @@ impl Config {
                 line_read,
             );
         }
-        files
+        self.scripts = Arc::new(scripts);
+        (http, kept, files)
     }
 
     /// Whether `other` puts the same section in force from the same resource contents.
     pub fn same(&self, other: &Config) -> bool {
         self.def.reads_the_same(&other.def) && self.resources == other.resources
     }
+}
+
+/// The rules of `def` but for its scripts. `visit` is given a view of each only with `views`.
+fn compile_rules(
+    def: &MitmDef,
+    prepared: &PreparedResources,
+    regexes: &Arc<Regexes>,
+    views: bool,
+    visit: &mut Visit<'_>,
+) -> (Rules, Vec<FileRecord>) {
+    let mut rules = Rules::default();
+    let mut files = UsedFiles::default();
+    let map_local = |def: &MapLocalDef, files: &mut UsedFiles| {
+        let rule = compile_map_local(def, prepared, files, regexes)?;
+        let view = views.then(|| rule.view(def));
+        Ok((rule, view))
+    };
+    each("url-rewrite", &def.url_rewrite, visit, |read, module| {
+        compiled(
+            read,
+            |def| compile_url_rewrite(def, regexes),
+            |mut rule| {
+                rule.module = module.cloned();
+                let view = views.then(|| rule.view());
+                rules.url_rewrites.push(rule);
+                view
+            },
+        )
+    });
+    each(
+        "header-rewrite",
+        &def.header_rewrite,
+        visit,
+        |read, module| {
+            compiled(
+                read,
+                |def| compile_header_rewrite(def, regexes),
+                |mut rule| {
+                    rule.module = module.cloned();
+                    let view = views.then(|| rule.view());
+                    rules.header_rewrites.push(rule);
+                    view
+                },
+            )
+        },
+    );
+    each("body-rewrite", &def.body_rewrite, visit, |read, module| {
+        compiled(
+            read,
+            |def| compile_body_rewrite(def, prepared, &mut files, regexes),
+            |mut rule| {
+                rule.module = module.cloned();
+                let view = views.then(|| rule.view());
+                rules.body_rewrites.push(Arc::new(rule));
+                view
+            },
+        )
+    });
+    each("map-local", &def.map_local, visit, |read, module| {
+        compiled(
+            read,
+            |def| map_local(def, &mut files),
+            |(mut rule, view)| {
+                rule.module = module.cloned();
+                rules.map_locals.push(rule);
+                view
+            },
+        )
+    });
+    each(
+        "request-body-mock",
+        &def.request_body_mock,
+        visit,
+        |read, module| {
+            compiled(
+                read,
+                |def| map_local(def, &mut files),
+                |(mut rule, view)| {
+                    rule.module = module.cloned();
+                    rules.request_mocks.push(rule);
+                    view
+                },
+            )
+        },
+    );
+    (rules, files.records)
+}
+
+/// The rules of a section already applied, whose errors were reported then: `script_lines` has
+/// for each of `scripts` its line in `def`.
+pub(crate) fn recompile_rules(
+    def: &MitmDef,
+    prepared: &PreparedResources,
+    regexes: &Arc<Regexes>,
+    scripts: &Scripts,
+    script_lines: &[usize],
+) -> Rules {
+    let (mut rules, _) = compile_rules(def, prepared, regexes, false, &mut |_, _, _, _, _| {});
+    for (script, &at) in scripts.all().iter().zip(script_lines) {
+        if let Read::Ok(line) = &def.script[at].read
+            && let Ok(matching) = Matching::new(line, regexes)
+        {
+            rules.scripts.extend(HttpScript::new(script, matching));
+        }
+    }
+    rules
 }
 
 /// A section compiled from one read of its resources, and what checking it reports. An apply
@@ -492,12 +534,14 @@ impl PreparedCandidate {
             config.limits.script_memory as usize,
             config.limits.script_concurrency,
         );
+        let compile_heap = script_heap(env.room.left(), 0, compile_slot as u64)
+            .map_or(compile_slot, |heap| heap as usize);
         let mut errors = Vec::new();
         let mut newly_compiled = NewPrograms::new();
-        let resources = Arc::new(config.add_lines(
+        let (rules, script_lines, resources) = config.add_lines(
             &def,
             env,
-            compile_slot,
+            compile_heap,
             prepared,
             &mut newly_compiled,
             &mut |key, index, text, origin, read| {
@@ -534,14 +578,25 @@ impl PreparedCandidate {
                         });
                 }
             },
-        ));
-        let def = Arc::new(def);
+        );
+        let (def, resources) = (Arc::new(def), Arc::new(resources));
         config.resources = resources.clone();
         config.def = def.clone();
         config.hosts.index();
         config.skip_verify_hosts.index();
-        config.rules.index();
-        config.plain_http = config.rules.acts_on_requests();
+        config.plain_http = rules.acts_on_requests();
+        rules.index();
+        config.rules = if env.reclaims_memory {
+            let recipe = Recipe {
+                def: def.clone(),
+                files: AppliedFiles::new(env.resources.clone(), prepared),
+                scripts: config.scripts.clone(),
+                script_lines,
+            };
+            RuleStore::on_demand(recipe, rules)
+        } else {
+            RuleStore::Resident(Arc::new(rules))
+        };
         let applied = Applied {
             def,
             resources,
@@ -590,6 +645,8 @@ mod tests {
             resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
             ceilings: None,
+            reclaims_memory: false,
+            room: Room::new(None),
             regexes: Arc::default(),
         };
         (home, env)

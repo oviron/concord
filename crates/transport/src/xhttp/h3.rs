@@ -1,6 +1,4 @@
-mod io;
-
-use std::io as stdio;
+use std::io;
 use std::sync::Arc;
 
 use ::h3::error::StreamError;
@@ -9,14 +7,14 @@ use concord_common::session_slot::SessionSlot;
 use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
 
-use crate::h3io::{BidiStream, H3Conn, H3Upload, H3Writer, h3_io_error as error};
+use crate::h3io::{BidiStream, H3Conn, H3Response, H3Upload, H3Writer, h3_io_error as error};
 
 use super::BoxRead;
 use super::request::Built;
 use super::transport::Pending;
 
 pub type QuicDialFn = Arc<
-    dyn Fn() -> BoxFuture<'static, stdio::Result<(quinn::Connection, Arc<dyn Send + Sync>)>>
+    dyn Fn() -> BoxFuture<'static, io::Result<(quinn::Connection, Arc<dyn Send + Sync>)>>
         + Send
         + Sync,
 >;
@@ -44,7 +42,7 @@ impl H3Transport {
         }
     }
 
-    async fn establish(&self, scope: &crate::DialScope) -> stdio::Result<Arc<Session>> {
+    async fn establish(&self, scope: &crate::DialScope) -> io::Result<Arc<Session>> {
         let (conn, guard) = scope.scoped((self.dial)()).await?;
         let made = ::h3::client::builder()
             .send_grease(false)
@@ -60,7 +58,7 @@ impl H3Transport {
         &self,
         request: http::Request<()>,
         scope: &crate::DialScope,
-    ) -> stdio::Result<(Arc<Session>, Result<BidiStream, StreamError>)> {
+    ) -> io::Result<(Arc<Session>, Result<BidiStream, StreamError>)> {
         let session = self
             .session
             .offer_unless(
@@ -81,7 +79,7 @@ impl H3Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> stdio::Result<(BidiStream, Arc<Session>)> {
+    ) -> io::Result<(BidiStream, Arc<Session>)> {
         let mut request = http::Request::builder()
             .method(req.method.as_str())
             .version(http::Version::HTTP_3)
@@ -106,7 +104,10 @@ impl H3Transport {
         Box::pin(async move {
             let response = recv.recv_response().await.map_err(error)?;
             let status = response.status().as_u16();
-            Ok((status, Box::new(io::Reader::new(recv, session)) as BoxRead))
+            Ok((
+                status,
+                Box::new(H3Response::answered(recv, session)) as BoxRead,
+            ))
         })
     }
 
@@ -115,7 +116,7 @@ impl H3Transport {
         req: &Built,
         body: Vec<u8>,
         scope: &crate::DialScope,
-    ) -> stdio::Result<u16> {
+    ) -> io::Result<u16> {
         let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         let mut upload = H3Upload::new(send);
@@ -133,7 +134,7 @@ impl H3Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> stdio::Result<Pending> {
+    ) -> io::Result<Pending> {
         let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         H3Upload::new(send).finish().await?;
@@ -144,7 +145,7 @@ impl H3Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> stdio::Result<(super::Upload, Pending)> {
+    ) -> io::Result<(super::Upload, Pending)> {
         let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         Ok((

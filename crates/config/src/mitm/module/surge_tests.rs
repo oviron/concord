@@ -7,6 +7,8 @@ use crate::mitm::module::{
 };
 use crate::mitm::{BodyActionDef, HeaderEditDef, ScriptKind};
 
+mod partly_read_tests;
+
 fn read(text: &str) -> ModuleDef {
     let none = BTreeMap::new();
     let environment = Environment {
@@ -249,4 +251,77 @@ fn resource_index_preserves_order_kind_and_deduped_lines() {
         .map(|r| (r.url, r.kind, r.lines))
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_line_that_says_nothing_runs_with_the_defaults_of_its_own_syntax() {
+    let task = "https://cdn.test/a.js";
+    for (text, timeout, any_size) in [
+        (
+            format!("[Script]\nA = type=http-response,pattern=^a,script-path={task}"),
+            None,
+            false,
+        ),
+        (
+            format!("[Script]\nA = type=cron,cronexp=\"0 8 * * *\",script-path={task}"),
+            None,
+            false,
+        ),
+        (format!("[Script]\nTool = script-path={task}"), None, false),
+        (
+            format!("[Script]\ngeneric then script(\"{task}\")"),
+            Some(300.0),
+            true,
+        ),
+        (
+            format!(
+                "[Script]\nresponse if ${{url}} ~= /^a/ then script(\"{task}\") with requires_body=true"
+            ),
+            Some(20.0),
+            true,
+        ),
+        (
+            format!("[Script]\nhttp-response ^a script-path={task}"),
+            Some(20.0),
+            true,
+        ),
+        (
+            format!("[Script]\ncron \"0 8 * * *\" script-path={task}"),
+            Some(300.0),
+            true,
+        ),
+        (
+            format!("[Script]\nhttp-request ^a script-path={task},timeout=7"),
+            Some(7.0),
+            true,
+        ),
+        (
+            format!("[Plugin]\n[Script]\nA = type=http-response,pattern=^a,script-path={task}"),
+            None,
+            false,
+        ),
+        (
+            format!("^a url script-response-body {task}"),
+            Some(10.0),
+            true,
+        ),
+        (format!("0 8 * * * {task}"), Some(300.0), true),
+    ] {
+        let def = read(&text);
+        let script = def.lists.script[0].def.as_ref().unwrap();
+        assert_eq!(
+            (script.timeout, script.any_size),
+            (timeout, any_size),
+            "{text}"
+        );
+    }
+    for (text, any_size) in [
+        ("[Body Rewrite]\nhttp-response ^a b c", false),
+        ("[Rewrite]\n^a response-body-replace-regex b c", true),
+        ("^a url response-body b response-body c", true),
+    ] {
+        let def = read(text);
+        let rewrite = def.lists.body_rewrite[0].def.as_ref().unwrap();
+        assert_eq!(rewrite.any_size, any_size, "{text}");
+    }
 }

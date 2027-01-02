@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
+use concord_common::FlowProtocol;
 use concord_common::sync::lock;
 use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
@@ -20,7 +21,7 @@ const ALPN: &str = "h3";
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 struct Session {
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     requests: Requests,
 }
@@ -63,7 +64,7 @@ impl Doh3Client {
     async fn dial(&self, cx: Cx) -> io::Result<Session> {
         let (socket, peer) = self
             .connector
-            .quic_socket(&self.target.host, self.target.port, cx)
+            .quic_socket(&self.target.host, self.target.port, FlowProtocol::Doh3, cx)
             .await?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -84,7 +85,7 @@ impl Doh3Client {
             let _ = driver.wait_idle().await;
         });
         Ok(Session {
-            _endpoint: endpoint,
+            endpoint,
             conn,
             requests,
         })
@@ -153,6 +154,7 @@ impl Client for Doh3Client {
 fn close(session: Option<Arc<Session>>) {
     if let Some(session) = session {
         session.conn.close(0u32.into(), b"");
+        session.endpoint.close(0u32.into(), b"");
     }
 }
 

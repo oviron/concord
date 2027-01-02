@@ -59,13 +59,6 @@ fn stopped<E>(_: E) -> NodeError {
     NodeError::Fatal("a task on the Tailnet Lock state failed".into())
 }
 
-struct Peer {
-    id: i64,
-    key: NodePublicKey,
-    signature: Vec<u8>,
-    unsigned_peer_api_only: bool,
-}
-
 /// What the control server says of the Lock: on or off, and its head.
 fn announced(tailnet: &Tailnet) -> (bool, Option<AumHash>) {
     let Some(info) = &tailnet.lock else {
@@ -152,21 +145,23 @@ impl TailnetLock {
             .key
             .map(|key| (key, tailnet.own.key_signature.clone()));
         let mut keyless = BTreeSet::new();
-        let mut peers = Vec::new();
+        let (mut ids, mut peers) = (Vec::new(), Vec::new());
         for (&id, node) in &tailnet.peers {
             match node.key {
-                Some(key) => peers.push(Peer {
-                    id,
-                    key,
-                    signature: node.key_signature.clone(),
-                    unsigned_peer_api_only: node.unsigned_peer_api_only,
-                }),
+                Some(key) => {
+                    ids.push(id);
+                    peers.push(Candidate {
+                        key,
+                        signature: node.key_signature.clone(),
+                        unsigned_peer_api_only: node.unsigned_peer_api_only,
+                    });
+                }
                 None => {
                     keyless.insert(id);
                 }
             }
         }
-        let check = move || check(&authority, own, &peers);
+        let check = move || check(&authority, own, &ids, &peers);
         let mut verdict = reach.tasks.spawn_blocking(check).await.map_err(stopped)?;
         verdict.refused.append(&mut keyless);
         self.last = Some((inputs, verdict.clone()));
@@ -382,23 +377,18 @@ fn digest(authority: &Authority, tailnet: &Tailnet) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn check(authority: &Authority, own: Option<(NodePublicKey, Vec<u8>)>, peers: &[Peer]) -> Verdict {
-    let candidates: Vec<Candidate<'_>> = peers
-        .iter()
-        .map(|peer| Candidate {
-            key: &peer.key,
-            signature: &peer.signature,
-            unsigned_peer_api_only: peer.unsigned_peer_api_only,
-        })
-        .collect();
+/// `ids` names `peers`, in the same order.
+fn check(
+    authority: &Authority,
+    own: Option<(NodePublicKey, Vec<u8>)>,
+    ids: &[i64],
+    peers: &[Candidate],
+) -> Verdict {
     let mut refused = BTreeSet::new();
-    for (peer, refusal) in peers.iter().zip(authority.refusals(&candidates)) {
+    for (&id, refusal) in ids.iter().zip(authority.refusals(peers)) {
         if let Some(why) = refusal {
-            tracing::info!(
-                "[Tailscale] Tailnet Lock turns node {} away: {why:?}",
-                peer.id
-            );
-            refused.insert(peer.id);
+            tracing::info!("[Tailscale] Tailnet Lock turns node {id} away: {why:?}");
+            refused.insert(id);
         }
     }
     let locked_out =

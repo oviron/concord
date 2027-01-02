@@ -201,6 +201,7 @@ pub(crate) fn drive(
                 });
                 state.process_looked_up = true;
             }
+            Step::NeedProtocol => state.protocol_looked_up = true,
             Step::NeedScript { id, name } => {
                 trace.scripts.push(name.to_string());
                 state.scripts.push((id, flow.scripts.contains(&name)));

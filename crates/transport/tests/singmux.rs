@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream};
-use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
+use concord_transport::{MuxDialFn, MuxProtocol, MuxStreamKind, SingMuxClient, SingMuxOptions};
 use http::Response;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, WriteHalf, duplex, split};
 use tokio::sync::{Notify, mpsc};
@@ -693,7 +693,7 @@ async fn udp_with_a_fixed_destination_and_per_packet_addresses() {
         let dns = Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
         let mut io = h
             .client
-            .connect_udp(&dns, &Default::default())
+            .request(MuxStreamKind::Udp, &dns, &Default::default())
             .await
             .unwrap();
         io.write_all(&packet(b"one", None)).await.unwrap();

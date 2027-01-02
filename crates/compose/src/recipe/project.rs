@@ -88,11 +88,7 @@ fn section(root: &Map, name: &str) -> Result<Value> {
 
 pub fn project(document: &ParsedDocument, sections: &[String]) -> Projection {
     let root = &document.root;
-    let rules: Vec<&str> = match (&document.rules, root.get("rules")) {
-        (Some(lines), _) => lines.iter().collect(),
-        (None, Some(Value::Array(items))) => items.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    };
+    let rules: Vec<&str> = document.rule_lines().collect();
     Projection {
         proxies: outbounds(root, "proxies"),
         proxy_groups: outbounds(root, "proxy-groups"),

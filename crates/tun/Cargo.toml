@@ -24,6 +24,7 @@ futures-util = { workspace = true }
 tun-rs = { workspace = true }
 concord-netstack = { workspace = true }
 concord-platform = { workspace = true }
+rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

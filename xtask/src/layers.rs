@@ -42,7 +42,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-rules",
-        Opt::Size,
+        Opt::Speed,
         &["concord-common", "concord-config"],
     ),
     ("concord-platform", Opt::Inherit, &["concord-common"]),
@@ -96,7 +96,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-dns",
-        Opt::Inherit,
+        Opt::Speed,
         &[
             "concord-common",
             "concord-config",
@@ -172,7 +172,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-mitm",
-        Opt::Inherit,
+        Opt::Speed,
         &[
             "concord-common",
             "concord-config",

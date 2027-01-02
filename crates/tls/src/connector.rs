@@ -135,11 +135,8 @@ impl TlsConnector {
             if let Some(warning) = warning {
                 warn_once(requested, warning);
             }
-            let spec = used
-                .spec()
-                .ok_or_else(|| TlsError::Config(format!("no hello for fingerprint {used}")))?;
             let connector = BoringConnector::new(
-                spec,
+                used,
                 policy,
                 &options.alpn,
                 client_auth,

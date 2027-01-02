@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::domain::{has_suffix, lowercase};
-use concord_common::{FlowMeta, InboundKind, Network, RouteState};
+use concord_common::{FlowMeta, FlowProtocol, InboundKind, Network, RouteState};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 use concord_config::net::{IpCidr, PortRange};
@@ -25,6 +25,7 @@ pub(crate) enum Yield {
     /// The destination IP is needed.
     Ip,
     Process,
+    Protocol,
     /// The verdict of the rule script the program numbers so.
     Script(u32),
 }
@@ -90,6 +91,7 @@ pub(crate) enum Node {
         mode: ProcessMode,
     },
     Network(Network),
+    Protocol(FlowProtocol),
     Uid(Box<[UidRange]>),
     RuleSet {
         handle: Arc<RuleSetHandle>,
@@ -135,10 +137,12 @@ pub(crate) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    pub(crate) fn of(state: &'a RouteState) -> Self {
+    /// `for_modules` while the rules of modules are matched.
+    pub(crate) fn of(state: &'a RouteState, for_modules: bool) -> Self {
+        let module_host = state.module_host.as_deref().filter(|_| for_modules);
         let lower = |name: Option<&'a str>| lowercase(name.unwrap_or(""));
         Names {
-            host: lower(state.host.as_deref()),
+            host: lower(state.host.as_deref().or(module_host)),
             dialed: lower(state.dialed.as_deref()),
             http: lower(state.http.as_deref().map(|http| &*http.host)),
         }
@@ -285,6 +289,24 @@ impl<'a> Ev<'a> {
         }))
     }
 
+    /// Undecided for a flow that did not tell in time, so that a `NOT` does not match it.
+    fn protocol(&mut self, asked: FlowProtocol) -> EvResult {
+        if asked.network() != Some(self.flow.network) {
+            return Ok(false);
+        }
+        if let Some(carried) = self.state.protocol {
+            return Ok(carried.is(asked));
+        }
+        if !asked.is_read() || self.lacks(Need::Opening) {
+            return Ok(false);
+        }
+        if !self.state.protocol_looked_up {
+            return Err(Yield::Protocol);
+        }
+        self.unknown = true;
+        Ok(false)
+    }
+
     fn script(&mut self, id: u32, resolves: bool) -> EvResult {
         if self.lacks(Need::Script) {
             return Ok(false);
@@ -407,10 +429,10 @@ impl<'a> Ev<'a> {
                 }
             }
             Node::Network(network) => self.flow.network == *network,
-            Node::Uid(ranges) => match self.process()?.2 {
-                Some(uid) if uid != 0 => ranges.iter().any(|r| (r.start..=r.end).contains(&uid)),
-                _ => false,
-            },
+            Node::Protocol(asked) => self.protocol(*asked)?,
+            Node::Uid(ranges) => self.process()?.2.is_some_and(|uid| {
+                uid != 0 && ranges.iter().any(|r| (r.start..=r.end).contains(&uid))
+            }),
             Node::RuleSet {
                 handle,
                 src,

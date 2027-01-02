@@ -127,7 +127,7 @@ async fn an_unknown_resource_is_refused() {
     let rig = Rig::new().await;
     rig.apply("rules:\n  - MATCH,DIRECT\n").await;
 
-    let failure = rig.engine.geo_update("GEOFOO").unwrap_err();
+    let failure = rig.engine.geo_update("GEOFOO", None).await.unwrap_err();
 
     assert!(
         matches!(failure, concord_engine::Failure::UnknownGeo(_)),
@@ -145,14 +145,14 @@ async fn one_update_per_resource_runs_at_a_time() {
     ))
     .await;
 
-    rig.engine.geo_update("MMDB").unwrap();
-    let second = rig.engine.geo_update("MMDB").unwrap_err();
+    rig.engine.geo_update("MMDB", None).await.unwrap();
+    let second = rig.engine.geo_update("MMDB", None).await.unwrap_err();
 
     assert!(
         matches!(second, concord_engine::Failure::GeoUpdating(_)),
         "{second:?}"
     );
-    rig.engine.geo_update("ASN").unwrap();
+    rig.engine.geo_update("ASN", None).await.unwrap();
     assert!(eventually(|| rig.geo_events("MMDB").first() == Some(&ResourcePhase::Updating)).await);
     rig.engine.shutdown().await;
 }
@@ -166,7 +166,7 @@ async fn a_failed_download_ends_the_update_with_an_error_and_frees_the_resource(
     ))
     .await;
 
-    rig.engine.geo_update("MMDB").unwrap();
+    rig.engine.geo_update("MMDB", None).await.unwrap();
 
     assert!(
         eventually(|| rig.geo_events("MMDB").iter().any(
@@ -176,7 +176,7 @@ async fn a_failed_download_ends_the_update_with_an_error_and_frees_the_resource(
         "{:?}",
         rig.geo_events("MMDB")
     );
-    assert!(rig.engine.geo_update("MMDB").is_ok());
+    assert!(rig.engine.geo_update("MMDB", None).await.is_ok());
     rig.engine.shutdown().await;
 }
 
@@ -191,7 +191,7 @@ async fn a_download_equal_to_the_file_on_disk_is_skipped_and_does_not_move_the_r
     .await;
     let before = rig.engine.watch_route(false);
 
-    rig.engine.geo_update("MMDB").unwrap();
+    rig.engine.geo_update("MMDB", None).await.unwrap();
 
     assert!(
         eventually(|| rig.geo_events("MMDB").contains(&ResourcePhase::Unchanged)).await,
@@ -199,6 +199,38 @@ async fn a_download_equal_to_the_file_on_disk_is_skipped_and_does_not_move_the_r
         rig.geo_events("MMDB")
     );
     assert_eq!(rig.engine.watch_route(false), before);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_without_a_config_updates_from_the_link_it_is_given() {
+    let given = serve(Some(b"same bytes")).await;
+    let configured = serve(Some(b"")).await;
+    let rig = Rig::new().await;
+    std::fs::write(rig.home.path().join("geoip.metadb"), b"same bytes").unwrap();
+
+    let link = Some(format!("http://{given}/m"));
+    rig.engine.geo_update("MMDB", link).await.unwrap();
+    assert!(
+        eventually(|| rig.geo_events("MMDB").last() == Some(&ResourcePhase::Unchanged)).await,
+        "{:?}",
+        rig.geo_events("MMDB")
+    );
+
+    rig.apply(&format!(
+        "geox-url:\n  mmdb: http://{configured}/m\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await;
+    rig.engine.geo_update("MMDB", None).await.unwrap();
+    assert!(
+        eventually(|| matches!(
+            rig.geo_events("MMDB").last(),
+            Some(ResourcePhase::Failed(error)) if error.contains("no data")
+        ))
+        .await,
+        "{:?}",
+        rig.geo_events("MMDB")
+    );
     rig.engine.shutdown().await;
 }
 
@@ -212,7 +244,7 @@ async fn an_invalid_download_leaves_the_file_on_disk() {
     ))
     .await;
 
-    rig.engine.geo_update("MMDB").unwrap();
+    rig.engine.geo_update("MMDB", None).await.unwrap();
 
     assert!(
         eventually(|| rig.geo_events("MMDB").iter().any(
@@ -422,7 +454,7 @@ async fn update_peak(kind: &str, key: &str, name: &str, rule: &str, body: &'stat
         tokio::time::sleep(Duration::from_millis(300)).await;
         std::fs::write("/proc/self/clear_refs", "5").unwrap();
         let (_, before) = memory().unwrap();
-        rig.engine.geo_update(kind).unwrap();
+        rig.engine.geo_update(kind, None).await.unwrap();
         let done = if changed {
             ResourcePhase::Updated
         } else {
@@ -452,7 +484,7 @@ async fn update_peak(kind: &str, key: &str, name: &str, rule: &str, body: &'stat
                 let staged = rig.home.path().join("staged");
                 std::fs::write(&staged, &old).unwrap();
                 std::fs::rename(&staged, rig.home.path().join(name)).unwrap();
-                rig.engine.geo_update(kind).unwrap();
+                rig.engine.geo_update(kind, None).await.unwrap();
                 let updated = || {
                     rig.geo_events(kind)
                         .iter()

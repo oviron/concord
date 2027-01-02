@@ -66,8 +66,8 @@ pub use claims::{
 };
 #[cfg(feature = "io")]
 pub use control::{
-    CONTROL_TIMEOUT, MeshControl, MeshLogin, MeshLoginBy, MeshPath, MeshPeer, MeshPing, MeshState,
-    MeshStatus,
+    CONTROL_TIMEOUT, HttpsPermit, MeshControl, MeshHttps, MeshHttpsFault, MeshHttpsState,
+    MeshLogin, MeshLoginBy, MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus,
 };
 
 /// A file a network keeps what it remembers in. The engine gives one that reads and replaces
@@ -309,6 +309,51 @@ mod control {
         pub own: Option<MeshPeer>,
         pub exit_node: String,
         pub peers: Vec<MeshPeer>,
+        pub https: MeshHttps,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HttpsPermit {
+        pub name: String,
+        pub to: u16,
+        pub protected: bool,
+    }
+
+    impl HttpsPermit {
+        /// The name also names files.
+        pub fn is_valid(&self) -> bool {
+            let is_label = |label: &str| {
+                let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+                (1..=63).contains(&label.len()) && label.bytes().all(plain)
+            };
+            self.name.len() <= 253 && self.name.contains('.') && self.name.split('.').all(is_label)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MeshHttpsFault {
+        Unsupported,
+        RateLimited,
+        Unreachable,
+        Storage,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum MeshHttpsState {
+        #[default]
+        Idle,
+        Issuing,
+        Ready,
+        Failed {
+            fault: MeshHttpsFault,
+            retry_at: i64,
+        },
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct MeshHttps {
+        pub name: String,
+        pub state: MeshHttpsState,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,6 +389,9 @@ mod control {
         }
 
         async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing>;
+
+        /// Without a permit nothing is requested, and HTTPS is closed by the time this returns.
+        fn set_https(&self, permit: Option<HttpsPermit>);
     }
 }
 

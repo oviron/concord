@@ -8,8 +8,8 @@ use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, Answer, BoxStream, ConnEnd, ConnStep, Decryption, EndReason, FlowMeta, Stream,
-    Undecrypted,
+    Address, Answer, BoxStream, ConnEnd, ConnStep, Decryption, EndReason, FlowMeta, Network,
+    Stream, Undecrypted,
 };
 use concord_group::{SmartFlow, Touch};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
@@ -19,10 +19,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::Upstream;
 use crate::flow::{FlowState, pre_handle};
-use crate::intercept::{InterceptFlow, Offer};
+use crate::intercept::{InterceptFlow, ModuleName, Offer};
+use crate::opening::{self, Opening};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, LiveOptions, Runtime};
 use crate::smart::{self, SmartMeter, flow_end};
+use crate::sniff::MAX_SNIFF_BUFFER;
 use crate::table::Tracked;
 use crate::target::{prepare, stream_target};
 use silent::{dial_ahead, first_bytes};
@@ -31,6 +33,10 @@ use silent::{dial_ahead, first_bytes};
 mod answering_tests;
 #[cfg(test)]
 mod first_bytes_tests;
+#[cfg(test)]
+mod module_names_tests;
+#[cfg(test)]
+mod protocol_tests;
 mod record;
 mod silent;
 #[cfg(test)]
@@ -42,7 +48,8 @@ pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_BYTES_WINDOW: Duration = Duration::from_millis(200);
 const FIRST_BYTES_MAX: usize = 4 * 1024;
 
-/// The ports sing-box takes for server-first, whose flows do not wait for the client either.
+/// The ports sing-box takes for server-first, whose flows are neither sniffed nor held for the
+/// client.
 fn is_mail_port(port: u16) -> bool {
     matches!(port, 25 | 110 | 143 | 465 | 587 | 993 | 995)
 }
@@ -78,11 +85,10 @@ pub(crate) async fn handle(
             }
         }));
     }
-    let setting_up = until_cancelled(
-        &closing,
-        set_up(&inner, runtime, meta, stream, accepted, answer),
-    );
-    let Some(Some(Some(SetUp {
+    let setting_up = set_up(&inner, runtime, meta, stream, accepted, answer);
+    let setting_up = until_cancelled(&closing, setting_up);
+    let setting_up = until_cancelled(scope.as_ref().unwrap_or(&closing), setting_up);
+    let Some(SetUp {
         live,
         flow,
         stream,
@@ -91,7 +97,7 @@ pub(crate) async fn handle(
         greeting,
         ended,
         undecrypted,
-    }))) = until_cancelled(scope.as_ref().unwrap_or(&closing), setting_up).await
+    }) = setting_up.await.flatten().flatten()
     else {
         return;
     };
@@ -189,8 +195,11 @@ async fn set_up(
         pre_handle_failed = true;
     }
 
+    if !pre_handle_failed && runtime.wants_module_name(&flow) {
+        flow.module_name = ModuleName::Wanted;
+    }
     let mut head = Vec::new();
-    if runtime.sniffer.enabled() {
+    if !is_mail_port(flow.port) {
         let mut target = flow.sniff_target();
         if runtime
             .sniffer
@@ -341,14 +350,41 @@ async fn dial_reading_first_bytes(
 ) -> Result<Dialed, FailedDial> {
     let live = runtime.live();
     let waits = !is_mail_port(flow.port);
+    let mut read_before = false;
+    let mut opening = None;
+    let mut first = Vec::new();
+    if runtime.program.reads_protocol(Network::Tcp) {
+        flow.protocol = opening::of_stream(head, &mut 0);
+        if head.is_empty() && waits {
+            // Only a read of the client, by the sniffer or the interceptor, takes time before this.
+            read_before = Instant::now() >= until;
+            opening = Some(Arc::<Opening>::default());
+            flow.opening.clone_from(&opening);
+        }
+    }
+    let opening = opening.as_deref();
     // Pinned before the branch: moved into one arm or the other, it would be held twice.
     let mut dialing = pin!(dial_traced(inner, runtime, flow, &live));
     if answering {
-        let dialed = dialing.await?;
+        let dialed = tokio::select! {
+            biased;
+            dialed = &mut dialing => dialed?,
+            () = asked(opening) => {
+                // The client speaks only once answered, which its first read does.
+                let until = if read_before {
+                    until
+                } else {
+                    Instant::now() + FIRST_BYTES_WINDOW
+                };
+                read_first_bytes(stream, &mut first, until, opening).await;
+                dialing.await?
+            }
+        };
         stream.flush().await?;
-        if waits && head.is_empty() && dialed.0.needs_handshake() {
-            let mut first = Vec::new();
-            read_first_bytes(stream, &mut first, until).await;
+        if waits && head.is_empty() && first.is_empty() && dialed.0.needs_handshake() {
+            read_first_bytes(stream, &mut first, until, None).await;
+        }
+        if !first.is_empty() {
             *head = first.into();
         }
         return Ok(dialed);
@@ -356,9 +392,8 @@ async fn dial_reading_first_bytes(
     if !head.is_empty() {
         return dialing.await;
     }
-    let mut first = Vec::new();
     let dialed = {
-        let mut reading = pin!(read_first_bytes(stream, &mut first, until));
+        let mut reading = pin!(read_first_bytes(stream, &mut first, until, opening));
         let mut read = false;
         let dialed = loop {
             tokio::select! {
@@ -376,10 +411,37 @@ async fn dial_reading_first_bytes(
     Ok(dialed)
 }
 
-async fn read_first_bytes(stream: &mut BoxStream, head: &mut Vec<u8>, until: Instant) {
+async fn asked(opening: Option<&Opening>) {
+    match opening {
+        Some(opening) => opening.asked().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Reads once, or for `opening` until the bytes tell what they open.
+async fn read_first_bytes(
+    stream: &mut BoxStream,
+    head: &mut Vec<u8>,
+    until: Instant,
+    opening: Option<&Opening>,
+) {
     head.reserve_exact(FIRST_BYTES_MAX);
-    if timeout_at(until, stream.read_buf(head)).await.is_err() {
+    let mut passed = 0;
+    let read = async {
+        loop {
+            let more = matches!(stream.read_buf(head).await, Ok(1..));
+            let told = opening.and_then(|_| opening::of_stream(head, &mut passed));
+            if opening.is_none() || told.is_some() || !more || head.len() >= MAX_SNIFF_BUFFER {
+                return told;
+            }
+        }
+    };
+    let read = timeout_at(until, read).await;
+    if head.is_empty() {
         head.shrink_to_fit();
+    }
+    if let Some(opening) = opening {
+        opening.tell(read.ok().flatten());
     }
 }
 
@@ -532,7 +594,7 @@ pub(crate) async fn dial_once(
 
 #[cfg(test)]
 mod tests {
-    use concord_common::{Network, NullSink};
+    use concord_common::NullSink;
     use concord_net::LoopbackGuard;
 
     use concord_common::{InboundInfo, InboundKind};

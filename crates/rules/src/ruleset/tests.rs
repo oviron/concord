@@ -27,8 +27,8 @@ pub(super) fn mrs_of(behavior: Behavior, source: &[u8]) -> Vec<u8> {
         .set;
     let count = set.count() as u64;
     let payload = match set.body {
-        Body::Domain(Some(set)) => MrsPayload::Domain(set),
-        Body::Ip(set) => MrsPayload::IpCidr(set),
+        Body::Domain(Some(Stored::Heap(set))) => MrsPayload::Domain(set),
+        Body::Ip(Stored::Heap(set)) => MrsPayload::IpCidr(set),
         _ => panic!("no .mrs holds this set"),
     };
     mrs::encode(count, &payload)
@@ -502,7 +502,7 @@ fn a_classical_entry_that_does_not_compile_is_left_out_alone() {
             parsed.warnings
         );
         assert!(parsed.warnings[1].contains("AND"), "{:?}", parsed.warnings);
-        assert!(!parsed.set.reads_http(), "merge={merge}");
+        assert!(!parsed.set.reads().http, "merge={merge}");
         assert!(host_matches(&parsed.set, "a.example.com"), "merge={merge}");
         assert!(host_matches(&parsed.set, "example.org"), "merge={merge}");
     }
@@ -675,5 +675,105 @@ fn program_memory_counts_keywords_wildcards_and_regexes() {
         let held = estimate(kind, &payloads) - table;
         let least = count as usize * per_rule + text;
         assert!(held >= least, "{kind} x{count}: {held} < {least}");
+    }
+}
+
+/// A file's bytes, aligned as a mapping is.
+struct InPlace(Vec<u128>);
+
+impl AsRef<[u8]> for InPlace {
+    fn as_ref(&self) -> &[u8] {
+        zerocopy::IntoBytes::as_bytes(self.0.as_slice())
+    }
+}
+
+#[test]
+fn a_set_searched_in_its_file_answers_as_it_does_in_memory() {
+    let mut hosts = vec![String::new()];
+    for depth in 0..4 {
+        let longer: Vec<String> = hosts
+            .iter()
+            .filter(|host| host.split_terminator('.').count() == depth)
+            .flat_map(|host| ["a", "b", "x", "com", "net"].map(|label| format!("{label}.{host}")))
+            .collect();
+        hosts.extend(longer);
+    }
+    let ips = [
+        "0.0.0.0",
+        "9.255.255.255",
+        "10.0.0.0",
+        "10.255.255.255",
+        "11.0.0.0",
+    ];
+    let ips6 = [
+        "::",
+        "2001:db8::",
+        "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:db9::",
+    ];
+    let ips: Vec<IpAddr> = ips
+        .iter()
+        .chain(&ips6)
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+    let domains = [
+        "+.a.com",
+        "b.com",
+        ".x.net",
+        "*.a.net",
+        "a.*.b.com",
+        "+.b.*.net",
+    ];
+    let sets: [(Behavior, &[&str]); 4] = [
+        (Behavior::Domain, &domains),
+        (Behavior::IpCidr, &["10.0.0.0/8"]),
+        (Behavior::IpCidr, &["2001:db8::/32"]),
+        (
+            Behavior::IpCidr,
+            &["10.0.0.0/8", "2001:db8::/32", "11.0.0.0/32"],
+        ),
+    ];
+    let geo = GeoStore::new(".");
+    for (behavior, entries) in sets {
+        let source = entries.join("\n");
+        let heap = RuleSet::parse_provider(
+            Some(behavior),
+            Some(Format::Text),
+            source.as_bytes(),
+            &env(),
+            0,
+        )
+        .unwrap()
+        .set;
+        let file: Vec<u8> = heap
+            .file_form()
+            .unwrap()
+            .parts()
+            .flatten()
+            .copied()
+            .collect();
+        let (words, rest) = file.as_chunks::<16>();
+        assert!(rest.is_empty());
+        let words = words
+            .iter()
+            .map(|word| u128::from_ne_bytes(*word))
+            .collect();
+        let mapped = RuleSet::from_file(Box::new(InPlace(words))).unwrap().set;
+        assert_eq!(mapped.heap_bytes(), 0);
+        let facts = |set: &RuleSet| (set.behavior(), set.count(), set.format());
+        assert_eq!(facts(&mapped), facts(&heap));
+        let mut hits = 0;
+        for host in &hosts {
+            let host = host.trim_end_matches('.');
+            let want = heap.match_domain(host, &geo);
+            assert_eq!(mapped.match_domain(host, &geo), want, "{entries:?} {host}");
+            hits += usize::from(want);
+        }
+        for ip in &ips {
+            let want = heap.match_ip(*ip, &geo);
+            assert_eq!(mapped.match_ip(*ip, &geo), want, "{entries:?} {ip}");
+            hits += usize::from(want);
+        }
+        assert!(hits > 0, "{entries:?}");
     }
 }

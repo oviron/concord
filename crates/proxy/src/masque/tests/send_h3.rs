@@ -13,5 +13,5 @@ pub(in super::super) async fn send_h3(
     let (stream, _far) = tokio::io::duplex(1);
     let dialect = Dialect::Cloudflare { mtu: 0 };
     let (mut link, _recv) = link(Box::new(stream), Some(datagrams), dialect);
-    send::<false>(outgoing, incoming, &mut link).await
+    send(outgoing, incoming, &mut link).await
 }

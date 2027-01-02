@@ -212,7 +212,7 @@ pub(crate) async fn run(ctx: &Ctx, direction: Direction, flows: usize) -> Io<Met
     }
     tokio::time::sleep(ctx.warmup).await;
     let mixed_port = match ctx.entry {
-        Entry::Socks(proxy) => Some(proxy.port()),
+        Entry::Socks(proxy) | Entry::Http(proxy) => Some(proxy.port()),
         Entry::Tun => None,
     };
     let tcp_before = sockets::snapshot(ctx.pids.core, mixed_port);

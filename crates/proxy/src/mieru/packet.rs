@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::addr::unmap;
-use concord_common::packet::{PacketSession, recv_packet, send_packet};
+use concord_common::packet::{PacketSession, recv_packet, send_slice};
 use concord_common::sync::AtomicU64;
-use concord_common::{Address, PacketBuf, Tasks};
-use concord_platform::is_unconnected_icmp_report;
+use concord_common::{Address, Tasks};
+use concord_platform::{is_lost_datagram, is_unconnected_icmp_report};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::MTU;
 use super::cipher::PacketCipher;
 use super::frame::{self, DataFrame};
 use super::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
@@ -150,30 +151,24 @@ pub(super) enum Carrier {
     Session(Arc<dyn PacketSession>),
 }
 
-impl From<UdpSocket> for Carrier {
-    fn from(socket: UdpSocket) -> Self {
-        Carrier::Socket(socket)
-    }
-}
-
 impl Carrier {
     async fn send_to(&self, datagram: &[u8], server: SocketAddr) -> io::Result<()> {
         match self {
             Carrier::Socket(socket) => socket.send_to(datagram, server).await.map(drop),
             Carrier::Session(session) => {
-                let mut pkt = PacketBuf::with_headroom(session.headroom());
-                pkt.extend_from_slice(datagram);
-                send_packet(&**session, &mut pkt, &Address::Socket(server)).await
+                send_slice(&**session, datagram, &Address::Socket(server)).await
             }
         }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
         match self {
-            Carrier::Socket(socket) => socket
-                .recv_from(buf)
-                .await
-                .map(|(len, from)| (len, Some(from))),
+            Carrier::Socket(socket) => loop {
+                match socket.recv_from(buf).await {
+                    Err(err) if is_lost_datagram(&err) => {}
+                    got => return got.map(|(len, from)| (len, Some(from))),
+                }
+            },
             Carrier::Session(session) => {
                 let (pkt, from) = recv_packet(&**session).await?;
                 let len = pkt.len().min(buf.len());
@@ -207,26 +202,21 @@ pub(super) struct PacketUnderlay {
 }
 
 impl PacketUnderlay {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the carrier, its credentials, its limits and its owner, each given once"
-    )]
     pub(super) fn start(
-        socket: impl Into<Carrier>,
+        socket: Carrier,
         server: SocketAddr,
         key: &[u8; 32],
         user: &str,
         pattern: Arc<Pattern>,
-        mtu: usize,
         factor: usize,
         tasks: &Tasks,
     ) -> Arc<PacketUnderlay> {
         let (idle_limit, volume_limit) = limits(factor);
         let underlay = Arc::new_cyclic(|me| PacketUnderlay {
             me: me.clone(),
-            socket: socket.into(),
+            socket,
             server,
-            datagrams: Datagrams::new(key, user, pattern, mtu),
+            datagrams: Datagrams::new(key, user, pattern, MTU),
             sessions: Mutex::new(HashMap::new()),
             retired: AtomicBool::new(false),
             die: tasks.child_token(),

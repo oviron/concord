@@ -8,6 +8,8 @@ use concord_common::mesh::InboundPorts;
 use super::super::tests::{quiet_config, setup_request};
 use super::super::{Engine, ProfileSource, SetupRequest};
 use super::PeerAdmission;
+use crate::accepted::GeneralPatch;
+use crate::engine::update::UpdateRequest;
 use crate::error::Failure;
 
 struct Rig {
@@ -261,5 +263,40 @@ async fn no_controller_holds_no_port() {
         ..controller_at("")
     };
     rig.apply(JOINED, admission).await.unwrap();
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_node_is_told_of_every_change_of_the_ports_the_core_listens_on() {
+    let rig = Rig::new(false).await;
+    let told = || rig.engine.env.mesh.own_ports().unwrap();
+    let [mixed, moved, entry] = [(); 3].map(|()| concord_test_support::port_to_bind_later());
+    let profile = format!("mixed-port: {mixed}\n{JOINED}");
+    rig.apply(&profile, controller_at("127.0.0.1:19090"))
+        .await
+        .unwrap();
+    assert_eq!(told(), [mixed, 19090].into());
+
+    let patch = UpdateRequest {
+        general: GeneralPatch {
+            mixed_port: Some(moved),
+            ..GeneralPatch::default()
+        },
+        controller: crate::accepted::ControllerPatch {
+            address: Some("127.0.0.1:19091".to_owned()),
+            ..Default::default()
+        },
+        ..UpdateRequest::default()
+    };
+    let ticket = rig.engine.life_ticket().unwrap();
+    let updated = rig.engine.update_with(ticket, Origin::Host, patch, None);
+    updated.await.unwrap();
+    assert_eq!(told(), [moved, 19091].into());
+
+    let ticket = rig.engine.life_ticket().unwrap();
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], entry));
+    let started = rig.engine.start_listeners_with(ticket, Some(address));
+    started.await.unwrap();
+    assert_eq!(told(), [moved, 19091, entry].into());
     rig.engine.shutdown().await;
 }

@@ -1,5 +1,5 @@
 //! The regexes traffic has had compiled, which take tens of KiB each with the match cache every
-//! thread keeps for one, and are let go while memory is short.
+//! thread keeps for one, and are let go when memory runs short.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -8,19 +8,14 @@ use concord_common::sync::lock;
 use concord_config::mitm::regex_source;
 use fancy_regex::Regex;
 
-use crate::limits::{PRESSURE_RELAY, Pressure};
-
 #[derive(Default)]
 pub(crate) struct RegexPool {
     sections: Mutex<Vec<Weak<Regexes>>>,
 }
 
 impl RegexPool {
-    pub(crate) fn section(&self, pressure: &Arc<Pressure>) -> Arc<Regexes> {
-        let section = Arc::new(Regexes {
-            pressure: pressure.clone(),
-            built: Mutex::default(),
-        });
+    pub(crate) fn section(&self) -> Arc<Regexes> {
+        let section = Arc::new(Regexes::default());
         let mut sections = lock(&self.sections);
         sections.retain(|section| section.strong_count() > 0);
         sections.push(Arc::downgrade(&section));
@@ -40,7 +35,6 @@ impl RegexPool {
 
 #[derive(Default)]
 pub(crate) struct Regexes {
-    pressure: Arc<Pressure>,
     built: Mutex<HashMap<Arc<str>, Option<Arc<Regex>>>>,
 }
 
@@ -59,11 +53,7 @@ impl Regexes {
             .inspect_err(|err| tracing::warn!("[MITM] {source} matches nothing: {err}"))
             .ok()
             .map(Arc::new);
-        let mut built = lock(&self.built);
-        // Read under the lock that `shed` takes after the level rises, so none slips in behind it.
-        if regex.is_none() || self.pressure.level() < PRESSURE_RELAY {
-            built.insert(source.clone(), regex.clone());
-        }
+        lock(&self.built).insert(source.clone(), regex.clone());
         regex
     }
 

@@ -32,7 +32,7 @@ fn build() -> io::Result<Host> {
         capabilities: &[],
         workers: None,
     };
-    Core::new(options, None, NativePlatform::new, |_, _| {}).map(|(core, _)| Host(core))
+    Core::new(options, None, None, NativePlatform::new, |_, _| {}).map(|(core, _)| Host(core))
 }
 
 #[test]

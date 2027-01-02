@@ -43,6 +43,7 @@ pub(crate) struct PolicyKey {
     skip: bool,
     pin: Option<[u8; 32]>,
     name_verify: Option<ServerName<'static>>,
+    any_name: bool,
 }
 
 /// `skip-cert-verify`, the SHA-256 pin and `name-cert-verify` in the order
@@ -53,6 +54,7 @@ pub struct CertPolicy {
     skip: bool,
     pin: Option<[u8; 32]>,
     name_verify: Option<ServerName<'static>>,
+    any_name: bool,
     trust: Arc<TrustStore>,
     algs: WebPkiSupportedAlgorithms,
 }
@@ -81,6 +83,7 @@ impl CertPolicy {
             skip: options.skip_cert_verify,
             pin,
             name_verify,
+            any_name: options.any_cert_name,
             trust,
             algs: provider().signature_verification_algorithms,
         })
@@ -91,6 +94,7 @@ impl CertPolicy {
             skip: self.skip,
             pin: self.pin,
             name_verify: self.name_verify.clone(),
+            any_name: self.any_name,
         }
     }
 
@@ -108,7 +112,7 @@ impl CertPolicy {
         )
     }
 
-    pub fn algorithms(&self) -> WebPkiSupportedAlgorithms {
+    pub(crate) fn algorithms(&self) -> WebPkiSupportedAlgorithms {
         self.algs
     }
 
@@ -122,12 +126,13 @@ impl CertPolicy {
             return self.verify_pin(pin, chain, server_name, now);
         }
         if let Some(name) = &self.name_verify {
-            return self.verify_path(chain, self.trust.anchors(), name, now);
+            return self.verify_path(chain, self.trust.anchors(), Some(name), now);
         }
         if self.skip {
             return Ok(());
         }
-        self.verify_path(chain, self.trust.anchors(), server_name, now)
+        let name = (!self.any_name).then_some(server_name);
+        self.verify_path(chain, self.trust.anchors(), name, now)
     }
 
     /// A rejected ECH offer's outer handshake: its `retry_configs` choose who later dials
@@ -138,7 +143,7 @@ impl CertPolicy {
         public_name: &ServerName<'_>,
         now: UnixTime,
     ) -> Result<(), TlsError> {
-        self.verify_path(chain, self.trust.anchors(), public_name, now)
+        self.verify_path(chain, self.trust.anchors(), Some(public_name), now)
     }
 
     fn verify_pin(
@@ -162,14 +167,14 @@ impl CertPolicy {
             .map_err(|err| TlsError::Certificate(format!("pinned certificate: {err}")))?;
         let name = self.name_verify.as_ref().unwrap_or(server_name);
         let upto = chain.get(..index).unwrap_or(chain);
-        self.verify_path(upto, std::slice::from_ref(&anchor), name, now)
+        self.verify_path(upto, std::slice::from_ref(&anchor), Some(name), now)
     }
 
     fn verify_path(
         &self,
         chain: &[CertificateDer<'_>],
         anchors: &[TrustAnchor<'_>],
-        name: &ServerName<'_>,
+        name: Option<&ServerName<'_>>,
         now: UnixTime,
     ) -> Result<(), TlsError> {
         let (leaf, intermediates) = chain
@@ -188,6 +193,9 @@ impl CertPolicy {
                 None,
             )
             .map_err(|err| TlsError::Certificate(format!("certificate verify failed: {err}")))?;
+        let Some(name) = name else {
+            return Ok(());
+        };
         end_entity
             .verify_is_valid_for_subject_name(name)
             .map_err(|err| TlsError::Certificate(format!("certificate verify failed: {err}")))

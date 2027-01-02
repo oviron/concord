@@ -207,7 +207,11 @@ impl Resolver {
         msg::fit_udp(resp, msg::request_udp_size(&req).min(SAFE_UDP_PACKET_SIZE))
     }
 
-    pub async fn exchange(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {
+    pub(crate) async fn exchange(
+        &self,
+        req: &Message,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
         if let Some(answer) = self.mesh_answer(req).await {
             return answer;
         }

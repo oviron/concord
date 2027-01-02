@@ -41,9 +41,9 @@ impl From<Failure> for SelectFailure {
 }
 
 impl Engine {
-    pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
+    pub fn node_states(&self, names: Option<&[String]>, most: usize) -> Vec<NodeStateView> {
         self.outbounds()
-            .map(|outbounds| outbounds.node_states(names))
+            .map(|outbounds| outbounds.node_states(names, most))
             .unwrap_or_default()
     }
 

@@ -10,6 +10,35 @@ pub fn is_token(bytes: &[u8]) -> bool {
         })
 }
 
+/// `None` while `data` is too short to tell; `passed`, zero at first, keeps how far it got.
+pub fn opens_http1(data: &[u8], passed: &mut usize) -> Option<bool> {
+    const VERSION: &[u8] = b"HTTP/1.";
+    data.first()?;
+    if *passed == 0 {
+        let method = data.split(|byte| *byte == b' ').next()?;
+        if !is_token(method) {
+            return Some(false);
+        }
+        if method.len() == data.len() {
+            return None;
+        }
+        *passed = method.len() + 1;
+    }
+    let ends = |byte: &u8| *byte <= b' ' || *byte == 0x7f;
+    let unread = data.get(*passed..)?;
+    *passed += unread.iter().position(ends).unwrap_or(unread.len());
+    let (before, rest) = data.split_at_checked(*passed)?;
+    let version = match rest.split_first()? {
+        (b' ', version) if !before.ends_with(b" ") => version,
+        _ => return Some(false),
+    };
+    let version = version.get(..VERSION.len()).unwrap_or(version);
+    if !VERSION.starts_with(version) {
+        return Some(false);
+    }
+    (version == VERSION).then_some(true)
+}
+
 pub fn trim_ows(mut value: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = value {
         value = rest;

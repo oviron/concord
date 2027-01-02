@@ -165,6 +165,7 @@ async fn secured(
     Ok(match path.as_str() {
         "/machine/register" => json_reply(&state.register(&machine, body).await),
         "/machine/map" => state.map(&machine, body),
+        "/machine/set-dns" => state.set_dns(body),
         path => match path.strip_prefix("/machine/tka/") {
             Some(what) => state.tailnet_lock(what, body),
             None => text(StatusCode::NOT_FOUND, "no such page"),

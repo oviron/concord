@@ -7,7 +7,8 @@ use crate::conn::ConnRecord;
 use crate::decryption::{Decryption, Undecrypted};
 use crate::serve::ServeFuture;
 use crate::{
-    Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, Host, HttpFacts, InboundKind,
+    Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, FlowProtocol, Host, HttpFacts,
+    InboundKind,
 };
 use async_trait::async_trait;
 
@@ -63,15 +64,36 @@ impl FlowName {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModuleName {
+    #[default]
+    Unread,
+    Wanted,
+    Missing,
+    Read(Host),
+}
+
+impl ModuleName {
+    pub fn host(&self) -> Option<&Host> {
+        match self {
+            ModuleName::Read(host) => Some(host),
+            ModuleName::Unread | ModuleName::Wanted | ModuleName::Missing => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InterceptFlow {
     pub meta: FlowMeta,
     pub name: FlowName,
+    pub module_name: ModuleName,
     pub dst_ip: Option<IpAddr>,
     pub port: u16,
     /// The client flow's timing, which the connections dialed for it take as their own.
     pub timing: ConnTiming,
     pub dns_queries: Vec<u64>,
+    /// What goes over it, once known.
+    pub carries: Option<FlowProtocol>,
 }
 
 impl InterceptFlow {
@@ -85,10 +107,12 @@ impl InterceptFlow {
         InterceptFlow {
             meta,
             name,
+            module_name: ModuleName::default(),
             dst_ip,
             port,
             timing,
             dns_queries: Vec::new(),
+            carries: None,
         }
     }
 
@@ -198,7 +222,7 @@ pub struct Route {
     /// The outbounds the connection leaves through, exit first. Requests with equal
     /// chains may share a connection.
     pub chain: Arc<[Arc<str>]>,
-    pub rule: Option<RuleLabel>,
+    pub rule: Option<MatchedRule>,
     /// A rule ahead of the deciding one was left undecided for want of the request, so
     /// routing again with it may end elsewhere.
     pub http_pending: bool,
@@ -209,7 +233,7 @@ impl Route {
     /// Constructs a decided route from an exclusive [`RouteDecision`].
     pub fn new(
         chain: Arc<[Arc<str>]>,
-        rule: Option<RuleLabel>,
+        rule: Option<MatchedRule>,
         http_pending: bool,
         decision: RouteDecision,
     ) -> Route {
@@ -279,8 +303,8 @@ impl ConnTag {
 }
 
 #[derive(Clone, Debug)]
-pub struct RuleLabel {
-    pub name: Arc<str>,
+pub struct MatchedRule {
+    pub type_name: Arc<str>,
     pub payload: Arc<str>,
     /// Its position in the main rule list, as `ConnRecord::rule_index`.
     pub index: Option<u32>,
@@ -289,7 +313,7 @@ pub struct RuleLabel {
 #[derive(Debug)]
 pub struct DialFailure {
     pub chain: Vec<Arc<str>>,
-    pub rule: Option<RuleLabel>,
+    pub rule: Option<MatchedRule>,
     pub error: io::Error,
     /// The failed connection, for [`UpstreamDialer::list_failed`]; only of a dial with
     /// [`UpstreamRequest::hold`].
@@ -327,7 +351,7 @@ pub trait UpstreamDialer: Send + Sync {
         &self,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        rule: Option<&RuleLabel>,
+        rule: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>>;
 
     /// Lists the connection of a [`DialFailure`] whose client is closed for it.
@@ -362,10 +386,12 @@ mod tests {
                     dscp: 0,
                 },
                 name: FlowName::Given("example.test".into()),
+                module_name: ModuleName::default(),
                 dst_ip: None,
                 port: 443,
                 timing: ConnTiming::default(),
                 dns_queries: Vec::new(),
+                carries: None,
             },
             hold: false,
             retry: false,

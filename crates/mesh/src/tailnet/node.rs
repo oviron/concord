@@ -10,8 +10,8 @@ use concord_common::mesh::{MeshLogin, MeshLoginBy, MeshPing, PEERAPI_PORT};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, DirectTx, Stack};
 use concord_tailscale::{
-    Digest, Env, IdentityEpoch, Inbound, Node, NodeConfig, NodeError, NodeView, Outbound, Started,
-    Traffic,
+    Certificate, Digest, Env, IdentityEpoch, Inbound, Node, NodeConfig, NodeError, NodeView,
+    Outbound, Started, Traffic,
 };
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,7 @@ pub(crate) trait Sink: Send + Sync + 'static {
     fn digest(&self, digest: Arc<Digest>);
     fn complaint(&self, complaint: Option<String>);
     fn wanted(&self, wanted: Wanted);
+    fn certificate(&self, certificate: Certificate);
     /// A node nobody stopped has ended. Called once at most, and last.
     fn ended(&self, reason: String);
 }
@@ -74,7 +75,12 @@ impl TailnetNode {
             inbound,
             ended,
         } = Node::start(config, env, tasks, stop.clone());
-        tasks.spawn(follow(node.view(), ended, stop, sink));
+        let news = News {
+            view: node.view(),
+            certificate: node.certificate(),
+            ended,
+        };
+        tasks.spawn(follow(news, stop, sink));
         let stack_epoch = watch::Sender::new(IdentityEpoch::default());
         let rx = NodeRx {
             inbound,
@@ -249,12 +255,18 @@ impl Shown {
     }
 }
 
-async fn follow(
-    mut view: watch::Receiver<NodeView>,
+struct News {
+    view: watch::Receiver<NodeView>,
+    certificate: watch::Receiver<Certificate>,
     ended: oneshot::Receiver<NodeError>,
-    stop: CancellationToken,
-    sink: Arc<dyn Sink>,
-) {
+}
+
+async fn follow(news: News, stop: CancellationToken, sink: Arc<dyn Sink>) {
+    let News {
+        mut view,
+        mut certificate,
+        ended,
+    } = news;
     let mut shown = Shown::default();
     let mut ended = pin!(ended);
     let why = loop {
@@ -265,6 +277,10 @@ async fn follow(
             Ok(()) = view.changed() => {
                 let next = view.borrow_and_update().clone();
                 shown.tell(&next, &*sink);
+            }
+            Ok(()) = certificate.changed() => {
+                let next = certificate.borrow_and_update().clone();
+                sink.certificate(next);
             }
         }
     };
@@ -313,6 +329,7 @@ mod tests {
             accept_routes: false,
             exit_node: String::new(),
             exit_node_allow_lan_access: false,
+            https: Default::default(),
         };
         let sink = Arc::new(Told::default());
         TailnetNode::start(config, Arc::new(env), tasks, stop, sink)
@@ -361,6 +378,10 @@ mod tests {
         fn wanted(&self, wanted: Wanted) {
             lock(&self.0).push("wanted".into());
             lock(&self.1).push(wanted);
+        }
+
+        fn certificate(&self, certificate: Certificate) {
+            lock(&self.0).push(format!("certificate {:?}", certificate.state));
         }
 
         fn ended(&self, reason: String) {
@@ -426,7 +447,12 @@ mod tests {
                 stop.cancel();
             }
             assert!(end.send(NodeError::Fatal("no key".into())).is_ok());
-            follow(watching, ended, stop, told.clone()).await;
+            let news = News {
+                view: watching,
+                certificate: watch::channel(Certificate::default()).1,
+                ended,
+            };
+            follow(news, stop, told.clone()).await;
             assert_eq!(*lock(&told.0), expected);
         }
     }

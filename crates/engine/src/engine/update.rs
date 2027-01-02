@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -78,8 +79,8 @@ impl Engine {
     fn patch_options(&self, options: &concord_common::CoreOptions, applied: &Applied) {
         let merged = self.merge_options(options);
         let running = self.is_running();
-        let config = self.memory.wanted(running, &merged, &applied.general);
-        let watchdog = self.memory.prepare(config);
+        let config = self.memory.wanted(&merged, &applied.general);
+        let watchdog = self.memory.prepare(config, running);
         self.memory.retire(&watchdog);
         self.mitm.set_trusted_ca(merged.mitm_trusted_ca.clone());
         self.install_merged_options(merged);
@@ -89,8 +90,8 @@ impl Engine {
     pub(super) fn sync_watchdog(&self, applied: &Applied) {
         let options = self.env.options.current.load();
         let running = self.is_running();
-        let config = self.memory.wanted(running, &options, &applied.general);
-        self.memory.apply(config);
+        let config = self.memory.wanted(&options, &applied.general);
+        self.memory.apply(config, running);
     }
 
     /// Returns the change it made, or the last change when it made none. Once the request is
@@ -120,12 +121,13 @@ impl Engine {
 
     /// Checks `next` and saves what `request` changes in the home the config in force was accepted
     /// in; refused or not saved, nothing changes. `next` takes the controller this leaves in force.
+    /// Returns the TCP ports the core's own listeners then hold.
     async fn save_update(
         &self,
         next: &mut Applied,
         request: &UpdateRequest,
         system_proxy: Option<SocketAddr>,
-    ) -> Result<(), Failure> {
+    ) -> Result<BTreeSet<u16>, Failure> {
         let mut accepted = self.config.target.lock().await;
         let saved = accepted.as_ref().map(|target| {
             let mut header = target.header.clone();
@@ -147,14 +149,14 @@ impl Engine {
             Some(_) => listens.map_or("", |(address, _)| address),
             None => &next.general.external_controller,
         };
-        super::peer_ports::refuse_own_ports(next, controller, system_proxy)?;
+        let own_ports = super::peer_ports::refuse_own_ports(next, controller, system_proxy)?;
         if let (Some(target), Some(header)) = (accepted.as_mut(), saved) {
             target.commit(header).await?;
             if request.controller.touches() {
                 (target.header.settings.controller.clone()).listen_in(&mut next.general);
             }
         }
-        Ok(())
+        Ok(own_ports)
     }
 
     async fn commit_update(
@@ -169,12 +171,16 @@ impl Engine {
         request.general.assign(&mut next.general, &mut next.tun);
         let system_proxy = state.listeners.system_proxy();
         let saved = self.save_update(&mut next, &request, system_proxy).await;
-        if let Err(failure) = saved {
-            if let Some(on_committed) = on_committed {
-                on_committed(Outcome::Failed(&failure));
+        let own_ports = match saved {
+            Ok(own_ports) => own_ports,
+            Err(failure) => {
+                if let Some(on_committed) = on_committed {
+                    on_committed(Outcome::Failed(&failure));
+                }
+                return Err(failure);
             }
-            return Err(failure);
-        }
+        };
+        self.env.mesh.set_own_ports(own_ports);
         Ok(self
             .install_update(state, origin, next, request, on_committed)
             .await)

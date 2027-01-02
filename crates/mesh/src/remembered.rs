@@ -228,9 +228,9 @@ impl DirTable {
         self.next_ver
     }
 
-    pub(crate) fn prune_except(&mut self, keep: Option<&Path>) {
+    pub(crate) fn prune_except(&mut self, keep: &Path) {
         self.entries.retain(|path, entry| {
-            if keep.is_some_and(|target| path.as_path() == target) {
+            if path == keep {
                 return true;
             }
             match &entry.store {
@@ -242,7 +242,7 @@ impl DirTable {
     }
 
     pub(crate) fn begin_stage(&mut self, dir: &Path) -> Result<Arc<SuffixStore>, PendingDirStage> {
-        self.prune_except(Some(dir));
+        self.prune_except(dir);
         if let Some(entry) = self.entries.get(dir) {
             match &entry.store {
                 DirStore::Live(weak) => {
@@ -339,7 +339,7 @@ impl DirTable {
                 store: next_store,
             },
         );
-        self.prune_except(Some(dir));
+        self.prune_except(dir);
     }
 }
 
@@ -398,8 +398,7 @@ pub(crate) mod testing {
     }
 
     impl DirTable {
-        pub(crate) fn live_count(&mut self) -> usize {
-            self.prune_except(None);
+        pub(crate) fn live_count(&self) -> usize {
             self.entries
                 .values()
                 .filter(|entry| matches!(&entry.store, DirStore::Live(w) if w.strong_count() > 0))

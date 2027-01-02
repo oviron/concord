@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshControl};
+use concord_common::mesh::{CONTROL_TIMEOUT, HttpsPermit, MeshControl};
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 
@@ -72,6 +72,20 @@ impl Control {
             }
             _ => map_control_err(mesh.target, None, err),
         })?;
+        Ok(Empty {})
+    }
+
+    pub(super) async fn mesh_set_https(
+        &self,
+        params: MeshSetHttpsParams,
+    ) -> Result<Empty, ApiError> {
+        let asked = params.https.map(convert::https_permit);
+        let permit = asked.clone().filter(HttpsPermit::is_valid);
+        let refused = asked.is_some() && permit.is_none();
+        self.mesh(params.network).control.set_https(permit);
+        if refused {
+            return Err(ApiError::invalid_field("https.name", "not a domain name"));
+        }
         Ok(Empty {})
     }
 
@@ -213,6 +227,11 @@ mod tests {
             Ok(())
         }
 
+        fn set_https(&self, permit: Option<core::HttpsPermit>) {
+            let name = permit.map(|permit| permit.name);
+            lock(&self.asked).push(format!("https for {name:?}"));
+        }
+
         async fn ping(
             &self,
             peer: IpAddr,
@@ -316,6 +335,8 @@ mod tests {
         async fn ping(&self, _: IpAddr, _: tokio::time::Instant) -> io::Result<core::MeshPing> {
             Err(io::ErrorKind::Unsupported.into())
         }
+
+        fn set_https(&self, _: Option<core::HttpsPermit>) {}
     }
 
     #[tokio::test]

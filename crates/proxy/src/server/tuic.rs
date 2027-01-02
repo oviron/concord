@@ -263,7 +263,7 @@ struct Conn {
     peer: Peer,
     cx: Arc<InboundCx>,
     auth: watch::Sender<Auth>,
-    sessions: Sessions<Address>,
+    sessions: Sessions,
 }
 
 impl Conn {
@@ -456,7 +456,7 @@ impl Conn {
                 self.cx.clone(),
             ));
         }
-        self.sessions.deliver(assoc, packet.part, Some);
+        self.sessions.deliver(assoc, packet.part);
     }
 }
 
@@ -949,7 +949,7 @@ mod tests {
     async fn idle_udp_association_expires_and_frees_slot_and_writer() {
         let running = running();
         let conn = running.connect(b"h3").await;
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(5)).unwrap();
         assert!(sessions.register(|_| Some(5)).is_none());
 
@@ -991,7 +991,7 @@ mod tests {
             t.max_concurrent_uni_streams(VarInt::from_u32(0));
         })
         .await;
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(15)).unwrap();
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
@@ -1037,7 +1037,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_association_drops_its_queued_datagram_replies() {
         let (conn, peer, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|_| {}).await;
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(16)).unwrap();
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
@@ -1072,7 +1072,7 @@ mod tests {
     async fn tuic_datagram_mode_renews_idle_only_on_successful_send() {
         let (client_conn, server_conn, _client_ep, _server_ep) =
             crate::tuic::udp::test_quic_pair(|_| {}).await;
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(9)).unwrap();
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker, CancellationToken::new());
@@ -1122,7 +1122,7 @@ mod tests {
             })
             .await;
         assert!(client_conn.max_datagram_size().is_some_and(|n| n < 10));
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(12)).unwrap();
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker, CancellationToken::new());
@@ -1169,7 +1169,7 @@ mod tests {
                 t.stream_receive_window(VarInt::from_u32(512));
             })
             .await;
-        let sessions = Sessions::<Address>::default();
+        let sessions = Sessions::default();
         let (_, inbox) = sessions.register(|_| Some(13)).unwrap();
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker, CancellationToken::new());

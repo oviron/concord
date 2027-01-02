@@ -80,6 +80,12 @@ dto! {
         /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
+        /// Send no connection whole, for a client that has them from another
+        /// watch: `counters` then also has the totals of the snapshot's
+        /// connections and of each newly opened one, and the deltas have only
+        /// `counters` and `closed`. Overrides `counters`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub counters_only: bool,
         /// List only this many in the snapshot, the newest. Absent lists every one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub limit: Option<u32>,
@@ -216,6 +222,9 @@ dto! {
 
     pub struct ConnectionSnapshot {
         pub connections: Vec<ConnectionInfo>,
+        /// In place of `connections` when the subscription asked for `countersOnly`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub counters: Vec<ConnectionCounter>,
         /// How many older open connections the `limit` left out. The deltas never have them in
         /// `opened`, only in `counters` and `closed`, by an id the client was not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,7 +252,8 @@ dto! {
 
     /// An `opened` entry that a client already has is a repeat and replaces it.
     /// A connection that opened and closed between two batches is in both lists,
-    /// so apply `opened` first, then `counters` and `ended`, then `closed`.
+    /// so apply `opened` first, then `counters` and `ended`, then `closed`. With `countersOnly`
+    /// it is in `counters` and `closed` alone.
     pub struct ConnectionDelta {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub opened: Vec<ConnectionInfo>,
@@ -252,10 +262,12 @@ dto! {
         /// Totals since each connection opened. Every id in `closed` has an
         /// entry here with its final totals, whether or not the subscription
         /// asked for `counters`; the others are only sent when it did, for the
-        /// connections whose traffic moved.
+        /// connections whose traffic moved and, with `countersOnly`, for each
+        /// newly opened one.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub counters: Vec<ConnectionCounter>,
-        /// Every id in `closed` has an entry here with why it ended.
+        /// Every id in `closed` has an entry here with why it ended, unless the
+        /// subscription asked for `countersOnly`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub ended: Vec<ConnectionEnd>,
     }

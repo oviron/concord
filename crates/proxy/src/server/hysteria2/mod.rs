@@ -273,7 +273,7 @@ struct Conn {
     controllers: Arc<SwitchFactory>,
     /// Whether and as whom the connection authenticated; the first stands.
     auth: watch::Sender<Auth>,
-    sessions: Sessions<String>,
+    sessions: Sessions,
 }
 
 impl Conn {
@@ -469,8 +469,7 @@ impl Conn {
                 self.cx.clone(),
             ));
         }
-        self.sessions
-            .deliver(id, message.into_fragment(), |addr| Address::parse(&addr));
+        self.sessions.deliver(id, message.into_fragment());
     }
 }
 

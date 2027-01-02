@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -7,51 +6,11 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker, ready};
 
 use concord_common::{Address, ReplySource, UdpReply};
+use rustc_hash::FxBuildHasher;
 
 use super::pool::TxPool;
 use super::replies::ReplyQueue;
 use super::reply_packet::ReplyPacket;
-
-#[derive(Default)]
-pub(crate) struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            if let Some(head) = word.get_mut(..chunk.len()) {
-                head.copy_from_slice(chunk);
-            }
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_u8(&mut self, value: u8) {
-        self.write_u64(u64::from(value));
-    }
-
-    fn write_u16(&mut self, value: u16) {
-        self.write_u64(u64::from(value));
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.write_u64(u64::from(value));
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        self.write_u64(value as u64);
-    }
-}
-
-pub(crate) type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// Writes datagrams back to one local UDP source as IP packets from whatever address the
 /// application sent to.
@@ -151,7 +110,7 @@ struct Recent {
 }
 
 pub(crate) struct UdpTable {
-    entries: HashMap<SocketAddr, Entry, FxBuild>,
+    entries: HashMap<SocketAddr, Entry, FxBuildHasher>,
     recency: VecDeque<Recent>,
     limit: usize,
     timeout_micros: i64,
@@ -171,7 +130,7 @@ impl UdpTable {
         limit: usize,
     ) -> Self {
         UdpTable {
-            entries: HashMap::with_capacity_and_hasher(256, FxBuild::default()),
+            entries: HashMap::with_capacity_and_hasher(256, FxBuildHasher),
             recency: VecDeque::with_capacity(256),
             limit,
             timeout_micros,

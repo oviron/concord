@@ -27,7 +27,7 @@ use super::IpOnly;
 struct NoTunnel;
 
 impl UpstreamTunnel for NoTunnel {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn UpstreamDialer> {
         self
     }
 }

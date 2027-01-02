@@ -10,7 +10,7 @@ use super::{Cursor, Out, Refusal, Scope, condition, refused, unreadable};
 use crate::mitm::rules::{header_value, mock_status, rewritable_header};
 use crate::mitm::text::decode_base64;
 use crate::mitm::{
-    BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
+    BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef, IssueKind,
     MapLocalBody, MapLocalDef, UrlAction, UrlRewriteDef,
 };
 
@@ -51,7 +51,7 @@ pub(super) fn read(
     matched: &Match,
     response: bool,
 ) -> Result<Vec<Out>, Refusal> {
-    let mut out = Vec::new();
+    let (mut out, mut left_out) = (Vec::new(), Vec::new());
     let mut mocks = 0;
     let mut other_than_headers = false;
     loop {
@@ -81,9 +81,9 @@ pub(super) fn read(
                         Arg::Many(_) => None,
                     })
                     .collect();
-                action.one(&args, &mut out)?;
+                action.one(&args, &mut out, &mut left_out)?;
             }
-            Some(count) => action.many(args, count, &mut out)?,
+            Some(count) => action.many(args, count, &mut out, &mut left_out)?,
         }
         if !cursor.symbol("|") {
             break;
@@ -100,6 +100,7 @@ pub(super) fn read(
     if mocks == 1 && matched.response.is_some() {
         return Err(unreadable("a response mock cannot test the response"));
     }
+    out.extend(left_out.into_iter().map(Out::Without));
     Ok(out)
 }
 
@@ -204,7 +205,13 @@ impl Action<'_> {
         }
     }
 
-    fn many(&self, args: Vec<Arg>, count: usize, out: &mut Vec<Out>) -> Result<(), Refusal> {
+    fn many(
+        &self,
+        args: Vec<Arg>,
+        count: usize,
+        out: &mut Vec<Out>,
+        left_out: &mut Vec<Refusal>,
+    ) -> Result<(), Refusal> {
         let columns: Vec<Vec<Token>> = args
             .into_iter()
             .map(|arg| match arg {
@@ -245,10 +252,15 @@ impl Action<'_> {
         if !self.name.contains(".header.") {
             return Err(unreadable(format!("{} takes no arrays", self.name)));
         }
-        (0..count).try_for_each(|at| self.one(&row(at), out))
+        (0..count).try_for_each(|at| self.one(&row(at), out, left_out))
     }
 
-    fn one(&self, args: &[Token], out: &mut Vec<Out>) -> Result<(), Refusal> {
+    fn one(
+        &self,
+        args: &[Token],
+        out: &mut Vec<Out>,
+        left_out: &mut Vec<Refusal>,
+    ) -> Result<(), Refusal> {
         let name = self.name;
         let verb = name.rsplit('.').next().unwrap_or_default();
         match (name, args) {
@@ -264,7 +276,7 @@ impl Action<'_> {
             ("reject" | "reject_img" | "reject_dict" | "reject_array" | "reject_video", _) => {
                 self.push(out, || self.reject(args))
             }
-            (_, _) if name.contains(".header.") => self.header(verb, args, out),
+            (_, _) if name.contains(".header.") => self.header(verb, args, out, left_out),
             (_, _) if name.ends_with(".body.replace") => {
                 let pair = self.replacement(args)?;
                 self.push(out, || Ok(self.body(BodyActionDef::Replace(vec![pair]))))
@@ -301,6 +313,7 @@ impl Action<'_> {
             head: self.matched.request.clone(),
             replacement: self.scope.text(parts, true)?,
             action,
+            same_host: false,
         })))
     }
 
@@ -326,6 +339,7 @@ impl Action<'_> {
                 head: self.matched.request.clone(),
                 replacement: String::new(),
                 action: quick,
+                same_host: false,
             })));
         }
         let (body, data, content_type) = match self.name {
@@ -349,14 +363,24 @@ impl Action<'_> {
         ))))
     }
 
-    fn header(&self, verb: &str, args: &[Token], out: &mut Vec<Out>) -> Result<(), Refusal> {
-        let name = rewritable_header(
-            &self.scope.string(
-                args.first()
-                    .ok_or_else(|| unreadable("expected a header name"))?,
-            )?,
-        )
-        .map_err(refused)?;
+    fn header(
+        &self,
+        verb: &str,
+        args: &[Token],
+        out: &mut Vec<Out>,
+        left_out: &mut Vec<Refusal>,
+    ) -> Result<(), Refusal> {
+        let name = self.scope.string(
+            args.first()
+                .ok_or_else(|| unreadable("expected a header name"))?,
+        )?;
+        let name = match rewritable_header(&name) {
+            Err(err) if err.kind == IssueKind::Unsupported => {
+                left_out.push(refused(err));
+                return Ok(());
+            }
+            name => name.map_err(refused)?,
+        };
         let value = |at: usize| -> Result<HeaderValue, Refusal> {
             let text = self.scope.string(
                 args.get(at)
@@ -406,6 +430,7 @@ impl Action<'_> {
             pattern: self.matched.url.clone(),
             conditions: self.conditions(),
             action,
+            any_size: true,
         }))
     }
 
@@ -440,6 +465,7 @@ impl Action<'_> {
                 _ => Err(unreadable(format!("unexpected {word}"))),
             },
             Token::Var(name) => self.scope.argument(name),
+            Token::Json(value) => Ok(value.clone()),
             other => self.scope.string(other).map(Value::String),
         }
     }

@@ -108,17 +108,8 @@ async fn read_server_hello(io: &mut RecordIo<BoxStream>) -> io::Result<Vec<u8>> 
         match record.header.first().copied() {
             Some(20) if record.body == [1] => continue,
             Some(21) => return Err(alert_error(&record.body)),
-            Some(22) => {
-                if hello.is_empty()
-                    && let Some(&[_, a, b, c]) = record.body.first_chunk::<4>()
-                {
-                    let len = (usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c);
-                    if record.body.len() == 4 + len {
-                        return Ok(record.body);
-                    }
-                }
-                hello.extend_from_slice(&record.body);
-            }
+            Some(22) if hello.is_empty() => hello = record.body,
+            Some(22) => hello.extend_from_slice(&record.body),
             _ => return Err(invalid_data("TLS: expected a handshake record")),
         }
         if let Some(&[_, a, b, c]) = hello.first_chunk::<4>() {
@@ -548,7 +539,6 @@ impl RealityClient {
         let hello = self.hello(name, self.core.policy.now().as_secs())?;
         let Handshake {
             io,
-            name,
             suite,
             hash,
             secrets,

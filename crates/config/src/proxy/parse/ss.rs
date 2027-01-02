@@ -1,5 +1,8 @@
 use super::*;
 
+/// The `host` of an HTTP or TLS disguise that names none.
+pub(super) const OBFS_HOST: &str = "bing.com";
+
 pub(super) fn parse_ss(f: &mut Fields<'_>) -> R<SsOpts> {
     let (server, port) = server_port(f)?;
     let password = f.req_string("password")?;
@@ -18,7 +21,7 @@ pub(super) fn parse_ss(f: &mut Fields<'_>) -> R<SsOpts> {
             let mode = o.string("mode")?;
             let host = o
                 .opt_string("host")?
-                .unwrap_or_else(|| "bing.com".to_string());
+                .unwrap_or_else(|| OBFS_HOST.to_string());
             if mode != "tls" && mode != "http" {
                 return Err(Fail::Hard(ConfigError::new(format!(
                     "'plugin-opts.mode': obfs mode error: {mode}"
@@ -74,7 +77,7 @@ fn websocket_plugin(o: &mut Fields<'_>, gost: bool) -> R<V2rayPlugin> {
         mode: o.string("mode")?,
         host: o
             .opt_string("host")?
-            .unwrap_or_else(|| "bing.com".to_string()),
+            .unwrap_or_else(|| OBFS_HOST.to_string()),
         path: o.string("path")?,
         tls,
         ech: if tls {

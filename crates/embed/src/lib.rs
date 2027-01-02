@@ -35,13 +35,15 @@ pub struct Core {
 }
 
 impl Core {
-    /// `on_thread_start` runs on every runtime thread before it does any work. `platform` is called
-    /// once the runtime holds its descriptors: a platform may keep one that it can do without,
-    /// which must not be what leaves the runtime short. `bind` runs on the new engine before the
-    /// control surface exists, for a platform that reads from the engine.
+    /// `on_thread_start` runs on every runtime thread before it does any work, and `on_thread_stop`
+    /// on the same thread after its last. `platform` is called once the runtime holds its
+    /// descriptors: a platform may keep one that it can do without, which must not be what leaves
+    /// the runtime short. `bind` runs on the new engine before the control surface exists, for a
+    /// platform that reads from the engine.
     pub fn new<P: Platform + 'static>(
         options: EmbedOptions,
         on_thread_start: Option<ThreadHook>,
+        on_thread_stop: Option<ThreadHook>,
         platform: impl FnOnce() -> P,
         bind: impl FnOnce(&Arc<P>, &Arc<Engine>),
     ) -> io::Result<(Self, Arc<P>)> {
@@ -56,6 +58,9 @@ impl Core {
             .enable_all();
         if let Some(hook) = on_thread_start {
             builder.on_thread_start(move || hook());
+        }
+        if let Some(hook) = on_thread_stop {
+            builder.on_thread_stop(move || hook());
         }
         let runtime = builder.build()?;
         let entered = runtime.enter();

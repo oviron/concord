@@ -548,6 +548,7 @@ pub(super) mod tests {
             stun_port: Some(to.port()),
             stun_only: false,
             port: 1,
+            insecure: false,
         };
         let region = Region {
             code: String::new(),

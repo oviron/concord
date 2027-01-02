@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::intercept::{
-    ConnInterceptor, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
-    RouteDecision, RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
+    ConnInterceptor, ConnTag, DialFailure, HeldConn, InterceptFlow, MatchedRule, Offer, Reject,
+    Route, RouteDecision, RoutePlan, Upstream, UpstreamDialer, UpstreamRequest,
 };
+use concord_common::pressure::MemoryPressure;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, ConnStep, ConnTiming, CoreEvent, Decryption, EventSink, FlowMeta,
@@ -34,6 +35,7 @@ use crate::cron::UtcClock;
 use crate::facade::{Mitm, MitmEnv};
 use crate::limits::HostCeilings;
 use crate::script::ScriptRuntime;
+use crate::shortage::MemoryGauge;
 
 mod logs;
 mod origin;
@@ -261,8 +263,8 @@ impl UpstreamDialer for TestDialer {
                 .cloned()
         });
         if let Some((needle, name, target)) = by_url {
-            let rule = Some(RuleLabel {
-                name: Arc::from("URLRegex"),
+            let rule = Some(MatchedRule {
+                type_name: Arc::from("URLRegex"),
                 payload: Arc::from(needle.as_str()),
                 index: None,
             });
@@ -284,8 +286,8 @@ impl UpstreamDialer for TestDialer {
         let pending = !lock(&self.url_routes).is_empty() && url.is_none();
         if lock(&self.rejected).contains(&host) {
             lock(&self.flows).push((request.flow.clone(), request.hold));
-            let rule = Some(RuleLabel {
-                name: Arc::from("DOMAIN"),
+            let rule = Some(MatchedRule {
+                type_name: Arc::from("DOMAIN"),
                 payload: Arc::from(host.as_str()),
                 index: None,
             });
@@ -319,7 +321,7 @@ impl UpstreamDialer for TestDialer {
         &self,
         flow: &InterceptFlow,
         chain: &[Arc<str>],
-        rule: Option<&RuleLabel>,
+        rule: Option<&MatchedRule>,
     ) -> Option<Arc<ConnTag>> {
         let seq = self.next.fetch_add(1, Ordering::SeqCst);
         let id = format!("closed-{seq}");
@@ -328,7 +330,8 @@ impl UpstreamDialer for TestDialer {
             chain.iter().map(ToString::to_string).collect(),
         ));
         lock(&self.closed_ids).push(id.clone());
-        lock(&self.closed_rules).push(rule.map(|rule| format!("{},{}", rule.name, rule.payload)));
+        lock(&self.closed_rules)
+            .push(rule.map(|rule| format!("{},{}", rule.type_name, rule.payload)));
         Some(test_conn(id, seq))
     }
 }
@@ -391,8 +394,8 @@ pub(crate) fn target_from_def(
 
 impl crate::config::Config {
     pub(crate) fn script_names(&self) -> Vec<&str> {
-        self.rules
-            .scripts
+        self.scripts
+            .all()
             .iter()
             .map(|script| script.name.as_str())
             .collect()
@@ -541,11 +544,26 @@ pub(crate) fn rig_dialing(origin: SocketAddr, runtime: Option<Arc<dyn ScriptRunt
     rig_within(origin, runtime, None, None)
 }
 
+/// As `rig_for`, on a host that takes back the memory of what nothing uses.
+pub(crate) fn rig_reclaiming(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
+    with_ca(rig_of(server.addr, runtime, None, None, true))
+}
+
 pub(crate) fn rig_within(
     origin: SocketAddr,
     runtime: Option<Arc<dyn ScriptRuntime>>,
     ceilings: Option<HostCeilings>,
-    memory: Option<crate::MemoryLine>,
+    memory: Option<Arc<dyn MemoryGauge>>,
+) -> Rig {
+    rig_of(origin, runtime, ceilings, memory, false)
+}
+
+fn rig_of(
+    origin: SocketAddr,
+    runtime: Option<Arc<dyn ScriptRuntime>>,
+    ceilings: Option<HostCeilings>,
+    memory: Option<Arc<dyn MemoryGauge>>,
+    reclaims_memory: bool,
 ) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(origin);
@@ -553,6 +571,7 @@ pub(crate) fn rig_within(
     let env = MitmEnv {
         ceilings,
         memory,
+        reclaims_memory,
         home: Arc::new(HomeDir::new(home.path())),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
@@ -570,6 +589,33 @@ pub(crate) fn rig_within(
         ceilings,
         _home: home,
         root: CertificateDer::from(Vec::new()),
+    }
+}
+
+pub(crate) struct FakeGauge {
+    left: u64,
+    /// Memory is very tight once the process would hold this much more.
+    pub spare: AtomicU64,
+}
+
+impl FakeGauge {
+    pub fn new(left: u64) -> Arc<FakeGauge> {
+        let spare = AtomicU64::new(u64::MAX);
+        Arc::new(FakeGauge { left, spare })
+    }
+}
+
+impl MemoryGauge for FakeGauge {
+    fn left(&self) -> Option<u64> {
+        Some(self.left)
+    }
+
+    fn pressure_with(&self, more: u64) -> MemoryPressure {
+        if more >= self.spare.load(Ordering::SeqCst) {
+            MemoryPressure::Critical
+        } else {
+            MemoryPressure::None
+        }
     }
 }
 

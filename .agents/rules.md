@@ -61,10 +61,10 @@
 
 ## Invalid Configuration
 
-`docs/compatibility.md` (How Unsupported Input Is Handled) says when a mistake rejects the profile, when a node is
-unavailable, and when a value is ignored with a warning. In all three, name the entry and what is wrong with it,
-without printing a password or private key, and use a default only when the user chose it or that section says so.
-Never silently substitute, drop, or keep running something other than what the UI shows.
+`docs/compatibility.md` (How Unsupported Input Is Handled) alone says what a mistake leads to and what runs after it;
+other documents point there. An outcome it does not cover goes in there first, as an exception with its reason. Whatever
+the outcome, name the entry and what is wrong with it, without printing a password or private key, and never substitute,
+drop or default a value silently, least of all one whose loss changes where traffic goes.
 
 A key added to the parser, or a default that changes, goes into `docs/config.yaml` in the same change.
 

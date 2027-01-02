@@ -6,62 +6,33 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use concord_common::budget::ByteBudget;
-use serde::Serialize;
 use serde_json::Value;
 
 use super::rule::Refusal;
 use super::source::split_commas;
-use super::{IgnoreReason, ModuleLimit, Unreadable};
+use super::{ArgumentDef, ArgumentKind, IgnoreReason, ModuleLimit, Unreadable};
 use crate::mitm::text::unquote;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum ArgumentKind {
-    Text,
-    /// `true` or `false`.
-    Switch,
-    Select {
-        options: Vec<String>,
-    },
+fn value_of<'a>(argument: &'a ArgumentDef, values: &'a BTreeMap<String, String>) -> &'a str {
+    values
+        .get(&argument.name)
+        .map_or(&argument.default, String::as_str)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArgumentDef {
-    pub name: String,
-    pub kind: ArgumentKind,
-    /// A number, which a typed use hands over as one.
-    pub number: bool,
-    pub default: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desc: Option<String>,
-    pub line: u32,
-}
-
-impl ArgumentDef {
-    /// The user's value, or the default.
-    pub fn value<'a>(&'a self, values: &'a BTreeMap<String, String>) -> &'a str {
-        values.get(&self.name).map_or(&self.default, String::as_str)
-    }
-
-    /// The value as its type has it, as Loon hands it on; `None` when the user left an input
-    /// or a select with no default empty, or the value does not read as its type.
-    pub fn typed(&self, values: &BTreeMap<String, String>) -> Option<Value> {
-        let text = self.value(values);
-        match &self.kind {
-            ArgumentKind::Switch => match text {
-                "true" => Some(Value::Bool(true)),
-                "false" => Some(Value::Bool(false)),
-                _ => None,
-            },
-            _ if text.is_empty() && !values.contains_key(&self.name) => None,
-            _ if self.number => serde_json::from_str::<Value>(text.trim())
-                .ok()
-                .filter(Value::is_number),
-            _ => Some(Value::String(text.to_string())),
-        }
+/// `None` also when the user left an input or a select with no default empty.
+fn typed_value(argument: &ArgumentDef, values: &BTreeMap<String, String>) -> Option<Value> {
+    let text = value_of(argument, values);
+    match &argument.kind {
+        ArgumentKind::Switch => match text {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        _ if text.is_empty() && !values.contains_key(&argument.name) => None,
+        _ if argument.number => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .filter(Value::is_number),
+        _ => Some(Value::String(text.to_string())),
     }
 }
 
@@ -231,14 +202,14 @@ impl<'a> Arguments<'a> {
     }
 
     pub(super) fn text(&self, argument: &'a ArgumentDef) -> Result<&'a str, Refusal> {
-        let text = argument.value(self.values);
+        let text = value_of(argument, self.values);
         self.expansion.charge(text.len())?;
         Ok(text)
     }
 
     pub(super) fn typed(&self, argument: &'a ArgumentDef) -> Result<Option<Value>, Refusal> {
         self.text(argument)?;
-        Ok(argument.typed(self.values))
+        Ok(typed_value(argument, self.values))
     }
 
     /// `line` with each `{{{name}}}` of a declared argument replaced by its value, as Surge does
@@ -308,12 +279,12 @@ mod tests {
             }
         );
         let values = BTreeMap::from([("price".to_string(), "2".to_string())]);
-        assert_eq!(price.typed(&values), Some(serde_json::json!(2)));
+        assert_eq!(typed_value(&price, &values), Some(serde_json::json!(2)));
         assert_eq!(
-            read("on = switch,true").unwrap().typed(&values),
+            typed_value(&read("on = switch,true").unwrap(), &values),
             Some(Value::Bool(true))
         );
-        assert_eq!(read("name = input").unwrap().typed(&values), None);
+        assert_eq!(typed_value(&read("name = input").unwrap(), &values), None);
         assert!(read("n = input,abc,type=number").is_err());
         assert!(read("n = input,1,type=integer").is_err());
         assert!(read("n = switch,true,type=number").is_err());

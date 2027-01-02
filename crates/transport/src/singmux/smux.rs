@@ -264,15 +264,10 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
             }
             core.bucket_notify.notified().await;
         }
-        let mut first = [0u8; 1];
-        if io.read(&mut first).await? == 0 {
-            return Ok(());
-        }
-        let mut rest = [0u8; 7];
-        io.read_exact(&mut rest).await?;
+        let mut head = [0u8; HEADER];
+        io.read_exact(&mut head).await?;
         core.heard.store(true, Ordering::Relaxed);
-        let [version] = first;
-        let [cmd, l0, l1, s0, s1, s2, s3] = rest;
+        let [version, cmd, l0, l1, s0, s1, s2, s3] = head;
         if version != VERSION {
             return Err(invalid("smux: invalid protocol version"));
         }

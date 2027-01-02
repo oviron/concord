@@ -540,6 +540,21 @@ fn naive_links_follow_ducksofts_scheme() {
 }
 
 #[test]
+fn a_reality_link_says_whether_the_post_quantum_share_was_set() {
+    for written in [None, Some(true), Some(false)] {
+        let mut reality = json!({"public-key": "pk", "short-id": "ab"});
+        if let Some(written) = written {
+            reality["support-x25519mlkem768"] = json!(written);
+        }
+        let link = encode_link(&object(json!({
+            "name": "r", "type": "vless", "server": "d.example", "port": 443, "uuid": "u",
+            "tls": true, "client-fingerprint": "chrome", "reality-opts": reality,
+        })));
+        assert_eq!(decode_link(&link)[0]["reality-opts"], reality, "{link}");
+    }
+}
+
+#[test]
 fn vless_share_link_options_decode_all_branches() {
     let rich = decode_link(
         "vless://u-1@d.example:443?security=reality&pbk=PK&sid=AB&support-x25519mlkem768=false&fp=safari&alpn=h2,http/1.1&pcs=sha256&packetEncoding=packet&type=ws&path=/ws&host=ws.example&ed=2048&eh=X-Early&encryption=none&flow=XTLS-RPRX-VISION#rich",

@@ -64,8 +64,9 @@ impl LoopbackGuard {
             return Ok(());
         }
         let ip = unmap(src.ip());
-        let local = ip.is_loopback() || ip.is_unspecified() || is_local_ip(ip);
-        if local && self.udp_ports.contains(&(ip.is_ipv6(), src.port())) {
+        if self.udp_ports.contains(&(ip.is_ipv6(), src.port()))
+            && (ip.is_loopback() || ip.is_unspecified() || is_local_ip(ip))
+        {
             return Err(CoreError::Loopback(src.to_string()).into());
         }
         Ok(())

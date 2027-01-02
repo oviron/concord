@@ -280,10 +280,10 @@ pub fn primary(workload: &str) -> &'static [&'static str] {
             "server_cpu_s_per_gb",
             "peak_mib",
         ],
-        "tcp-rr" | "mitm-rr" | "mitm-h2-rr" | "http-rr" => {
+        "tcp-rr" | "mitm-rr" | "mitm-h2-rr" | "http-rr" | "forward-rr" => {
             &["tps", "p50_us", "p99_us", "cpu_us_per_tx"]
         }
-        "tcp-crr" | "mitm-crr" | "udp-crr" => {
+        "tcp-crr" | "mitm-crr" | "udp-crr" | "forward-crr" => {
             &["cps", "p50_ms", "p99_ms", "cpu_us_per_conn", "error_pct"]
         }
         "page-load" => &[

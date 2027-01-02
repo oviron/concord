@@ -10,6 +10,24 @@ const PACING_UNPACED_SEGMENTS: u64 = 10;
 const PACING_TICK: u64 = 1_000;
 const TSO_RTT_SHIFT: u32 = 9;
 
+/// The pacing clock in nanoseconds; every other time in the engine is in microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PaceNanos(u64);
+
+impl PaceNanos {
+    pub(super) fn from_micros(micros: u64) -> PaceNanos {
+        PaceNanos(micros * 1000)
+    }
+
+    fn floor_micros(self) -> u64 {
+        self.0 / 1000
+    }
+
+    fn ceil_micros(self) -> u64 {
+        self.0.div_ceil(1000)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Delivery {
     delivered: u64,
@@ -166,7 +184,7 @@ impl Tcb {
             srtt: self.rtt.sampled.then_some(self.rtt.srtt),
             min_rtt: (self.rtt.min_rtt != u64::MAX).then_some(self.rtt.min_rtt),
             state: self.phase,
-            pace_next: self.pace_next / 1000,
+            pace_next: self.pace_next.floor_micros(),
             app_limited: self.delivery.app_limited != 0,
         }
     }
@@ -185,11 +203,11 @@ impl Tcb {
     pub(super) fn pace_blocked(&mut self, now: u64) -> bool {
         if !self.cc.paced()
             || self.segs_out < PACING_UNPACED_SEGMENTS
-            || self.pace_next <= (now + PACING_TICK) * 1000
+            || self.pace_next <= PaceNanos::from_micros(now + PACING_TICK)
         {
             return false;
         }
-        self.pace_at = Some(self.pace_next.div_ceil(1000) - PACING_TICK);
+        self.pace_at = Some(self.pace_next.ceil_micros() - PACING_TICK);
         true
     }
 
@@ -198,15 +216,15 @@ impl Tcb {
             return;
         };
         self.segs_out += segments;
-        let now = now * 1000;
+        let now = PaceNanos::from_micros(now);
         if rate == 0 || self.segs_out < PACING_UNPACED_SEGMENTS {
             self.pace_next = now;
             return;
         }
         let stamp = self.pace_next.max(now);
         let cost = u64::from(len) * 1_000_000_000 / rate;
-        let credit = stamp - self.pace_next;
-        self.pace_next = stamp + cost - (cost / 2).min(credit);
+        let credit = stamp.0 - self.pace_next.0;
+        self.pace_next = PaceNanos(stamp.0 + cost - (cost / 2).min(credit));
     }
 
     /// `tcp_tso_autosize`: under pacing, a frame carries about a millisecond of the pacing rate.
@@ -259,7 +277,12 @@ mod tests {
         );
         let now = 1_000_000;
         tcb.segs_out = PACING_UNPACED_SEGMENTS;
-        tcb.pace_next = (now + PACING_TICK) * 1000 + 1;
+        let limit = (now + PACING_TICK) * 1000;
+        for due in [limit - 1, limit] {
+            tcb.pace_next = PaceNanos(due);
+            assert!(!tcb.pace_blocked(now), "a send due at {due} ns is held");
+        }
+        tcb.pace_next = PaceNanos(limit + 1);
         assert!(tcb.pace_blocked(now));
         let at = tcb.pace_at.unwrap();
         assert!(

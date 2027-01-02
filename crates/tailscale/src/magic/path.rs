@@ -168,7 +168,7 @@ impl Step<'_> {
 
 #[derive(Default)]
 pub(crate) struct Path {
-    wireguard_only: bool,
+    pub(super) wireguard_only: bool,
     silent: bool,
     disco: Option<DiscoPublicKey>,
     home: Option<RegionId>,
@@ -182,10 +182,9 @@ pub(crate) struct Path {
 }
 
 impl Path {
-    pub(crate) fn new(wireguard_only: bool, silent: bool) -> Self {
+    pub(crate) fn new(wireguard_only: bool) -> Self {
         Self {
             wireguard_only,
-            silent,
             ..Self::default()
         }
     }
@@ -502,9 +501,11 @@ impl Path {
             return;
         }
         if key.is_none() {
-            let home = self.home;
-            *self = Self::new(false, self.silent);
-            self.home = home;
+            *self = Self {
+                silent: self.silent,
+                home: self.home,
+                ..Self::default()
+            };
             return;
         }
         self.disco = key;
@@ -663,7 +664,7 @@ mod tests {
     impl Sim {
         fn new(endpoints: &[SocketAddr]) -> Self {
             let mut sim = Self {
-                path: Path::new(false, false),
+                path: Path::default(),
                 now: Instant::now(),
             };
             sim.on(Input::DiscoKey(Some(key(1))));
@@ -852,7 +853,7 @@ mod tests {
     #[test]
     fn a_wireguard_only_peer_is_sent_straight_to_the_fastest() {
         let mut sim = Sim::new(&[]);
-        sim.path = Path::new(true, false);
+        sim.path = Path::new(true);
         sim.on(Input::Endpoints(&[public(), lan()]));
         let out = sim.on(Input::Send);
         assert_eq!(out.len(), 2);

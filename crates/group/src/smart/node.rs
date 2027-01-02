@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use super::wait::{Level, millis};
 use super::{
-    Cut, EJECT_BASE, EJECT_DECAY, EJECT_MAX, ESCALATION_SITES, RTO_VARIATION_MIN, RTT_ALPHA,
-    RTT_BETA, SITE_LIMIT, Settings, SiteKey, Stamp, T_FAIL_GAIN,
+    Cut, EJECT_BASE, EJECT_DECAY, EJECT_MAX, ESCALATION_SITES, PENALTY_MIN, RTO_VARIATION_MIN,
+    RTT_ALPHA, RTT_BETA, SITE_LIMIT, Settings, SiteKey, Stamp, T_FAIL_GAIN,
 };
 
 /// RFC 6298 smoothed round-trip time and variation, in milliseconds.
@@ -127,29 +127,27 @@ impl NodeState {
 
     /// `p / (1 - p) * T_fail` with `p = F / (S + F + 1)`, which is `F / (S + 1) * T_fail`.
     pub fn penalty_ms(&self, now: Stamp, half_life: Duration) -> f64 {
-        if self.failures == 0.0 {
-            return 0.0;
-        }
-        let Some(t_fail_ms) = self.t_fail_ms.filter(|&t| t != 0.0) else {
-            return 0.0;
-        };
-        let k = decay_factor(now.since(&self.counted_at), half_life);
-        let (s, f) = (self.successes * k, self.failures * k);
-        f / (s + 1.0) * t_fail_ms
+        let (a, b) = self.curve(now, half_life);
+        a / (b + 1.0)
     }
 
-    /// `(a, b)` with `penalty_ms` at `half_life * log2(u)` past `now` equal to `a / (b + u)`.
+    /// `(a, b)` with `penalty_ms` at `half_life * log2(u)` past `now` equal to `a / (b + u)`, zero once that is
+    /// below `PENALTY_MIN`.
     pub fn curve(&self, now: Stamp, half_life: Duration) -> (f64, f64) {
         let Some(t_fail_ms) = self.t_fail_ms.filter(|&t| t != 0.0 && self.failures != 0.0) else {
             return (0.0, 0.0);
         };
         let k = decay_factor(now.since(&self.counted_at), half_life);
-        (self.failures * k * t_fail_ms, self.successes * k)
+        let (a, b) = (self.failures * k * t_fail_ms, self.successes * k);
+        if a / (b + 1.0) < PENALTY_MIN {
+            return (0.0, 0.0);
+        }
+        (a, b)
     }
 
     /// Whether a success would move the penalty: without failures it is 0 whatever the successes.
-    pub fn penalized(&self) -> bool {
-        self.failures != 0.0
+    pub fn penalized(&self, now: Stamp, half_life: Duration) -> bool {
+        self.penalty_ms(now, half_life) != 0.0
     }
 
     pub fn ejection(&self, now: Stamp) -> (bool, Duration) {

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::*;
+use crate::view::LineView;
 
 pub(crate) fn parse_url_rewrite(line: &str) -> Result<UrlRewrite, LineError> {
     compile_url_rewrite(
@@ -43,7 +44,9 @@ pub(crate) fn parse_map_local(
         }
         _ => PreparedResources::default(),
     };
-    compile_map_local(&def, &prepared, &mut UsedFiles::default(), &Arc::default())
+    let rule = compile_map_local(&def, &prepared, &mut UsedFiles::default(), &Arc::default())?;
+    let view = rule.view(&def);
+    Ok((rule, view))
 }
 
 impl Rules {
@@ -53,7 +56,8 @@ impl Rules {
         heads: &Heads<'_>,
     ) -> Option<(&UrlRewrite, String)> {
         let scan = self.scan_request(url);
-        self.rewrite_url_from(&scan, url, heads)
+        self.rewrite_url_from(&scan, &TargetUrl::parse_http(url)?, heads)
+            .map(|(rule, replaced, _)| (rule, replaced))
     }
 
     pub(crate) fn map_local(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {

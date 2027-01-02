@@ -8,7 +8,7 @@ use crate::sniff::testdata::{
 use crate::sniff::testkit::make_client_hello;
 
 fn sniffer() -> QuicSniffer {
-    QuicSniffer::new(Policy::permissive(), DestOverride::ReplaceHost)
+    QuicSniffer::new(Some((Policy::permissive(), DestOverride::ReplaceHost)))
 }
 
 fn reassembler_mut(sniffer: &mut QuicSniffer) -> &mut Reassembler {

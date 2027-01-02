@@ -3,30 +3,29 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use concord_common::Tasks;
+use concord_common::pressure::MemoryPressure;
 use concord_config::MitmDef;
 use concord_config::mitm::module::{Environment, ModuleInput};
 use concord_config::mitm::modules::AppliedModule;
 use concord_download::Fetcher;
 use concord_mitm::{
     Body, BodyPart, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList,
-    ExchangeQuery, Limits, LocalClock, MemoryLine, MemoryShort, Mitm, MitmEnv, ModuleView,
-    QueryAnswer, RawConfig as MitmConfig, ScriptOutput, Validation,
+    ExchangeQuery, LocalClock, MemoryShort, Mitm, MitmEnv, ModuleView, QueryAnswer,
+    RawConfig as MitmConfig, ScriptOutput, Validation,
 };
 use concord_platform::HomeDir;
-use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 use serde_json::Value;
 
 #[cfg(not(all(test, unix)))]
 use self::store::StoreHandles;
-use self::store::{Applied, Refetch, ResourceStore};
-pub(crate) use self::store::{PostCommitWork, PreparedApply};
+pub(crate) use self::store::{Applied, PostCommitWork, PreparedApply};
+use self::store::{Refetch, ResourceStore};
 #[cfg(all(test, unix))]
 pub(crate) use self::store::{ResourceStore as ModuleResources, StoreHandles};
 use super::NOT_INITIALIZED;
 use super::events::OrderedEvents;
 use crate::error::Failure;
-use crate::host::MemoryBudget;
 
 mod disk;
 mod index;
@@ -133,26 +132,13 @@ impl MitmService {
         };
         let new_store = ResourceStore::open(handles);
 
-        let arbiter = Arc::downgrade(pressure);
         let mitm = Arc::new(Mitm::new(MitmEnv {
             home: home.clone(),
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
             ceilings: resources.mitm,
-            memory: resources
-                .memory
-                .map(MemoryBudget::thresholds)
-                .map(|lines| MemoryLine {
-                    below: lines.trigger,
-                    is_short: Box::new(move || {
-                        let used = concord_platform::process_memory_footprint();
-                        let is_short = used.is_some_and(|used| used >= lines.armed);
-                        if is_short && let Some(pressure) = arbiter.upgrade() {
-                            pressure.line_reached();
-                        }
-                        is_short
-                    }),
-                }),
+            reclaims_memory: resources.reclaims_memory,
+            memory: pressure.gauge(),
             events: self.events.sink().clone(),
             tasks,
         }));
@@ -166,8 +152,8 @@ impl MitmService {
         mitm.set_trusted_ca(settings.trusted_ca);
         mitm.set_running(settings.running);
         tunnel.set_interceptor(mitm.interceptor());
-        pressure.install_mitm(|effective| {
-            mitm.set_pressure(effective);
+        pressure.install_mitm(|level| {
+            mitm.set_pressure(level);
             self.active.store(Some(Arc::new(ActiveMitm {
                 mitm,
                 store: new_store,
@@ -266,34 +252,15 @@ impl MitmService {
 
     /// Waits for `gate` and compiles the section before any profile state is published.
     /// Cancelling this future leaves active MITM state, trust and status intact.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the section, what it loads and what it is compiled under"
-    )]
     pub(crate) async fn prepare_apply(
         &self,
         term: ActiveTerm,
-        section: &MitmDef,
-        modules: Vec<AppliedModule>,
-        limits: Limits,
-        trust: Arc<TrustStore>,
-        pins: Arc<concord_mitm::Pins>,
-        tasks: Tasks,
-        etag_support: bool,
+        applied: Applied,
     ) -> Result<PreparedApply, Failure> {
         let active = term.0;
-        let applied = Arc::new(Applied {
-            section: section.clone(),
-            modules,
-            limits,
-            trust,
-            pins,
-            tasks,
-            etag_support,
-        });
         active
             .store
-            .prepare_apply(active.mitm.clone(), applied)
+            .prepare_apply(active.mitm.clone(), Arc::new(applied))
             .await
     }
 
@@ -330,9 +297,15 @@ impl MitmService {
         }
     }
 
-    pub(crate) fn apply_effective_pressure(&self, level: u8) {
+    pub(crate) fn set_pressure(&self, level: MemoryPressure) {
         if let Some(active) = self.active.load_full() {
             active.mitm.set_pressure(level);
+        }
+    }
+
+    pub(crate) fn release_caches(&self) {
+        if let Some(active) = self.active.load_full() {
+            active.mitm.release_caches();
         }
     }
 

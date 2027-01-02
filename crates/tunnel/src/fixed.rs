@@ -11,8 +11,8 @@ use std::time::Duration;
 use concord_common::sync::lock;
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, BoxStream, ConnRecord, ConnStep, FlowMeta, PacketBuf, SockOpts, Special, UdpAssoc,
-    UdpFlow, UdpPayload, UdpReply,
+    Address, BoxStream, ConnEnd, ConnRecord, ConnStep, EndReason, FlowMeta, PacketBuf, SockOpts,
+    Special, UdpAssoc, UdpFlow, UdpPayload, UdpReply,
 };
 use concord_group::Touch;
 use concord_net::relay;
@@ -131,7 +131,8 @@ pub(crate) async fn tcp(
 
 /// A peer and the loopback address its datagrams go to.
 type Key = (SocketAddr, SocketAddr);
-type Flows = Arc<Mutex<HashMap<Key, mpsc::Sender<PacketBuf>>>>;
+/// Each waiting datagram holds only its bytes, not the 64 KiB of a [`PacketBuf`].
+type Flows = Arc<Mutex<HashMap<Key, mpsc::Sender<Box<[u8]>>>>>;
 
 /// The flows of one admitted port. They are this association's alone, so closing it ends
 /// exactly them, and a later association of the same port shares nothing with it.
@@ -158,7 +159,7 @@ impl UdpAssoc for Assoc {
             return;
         }
         let key = (flow.src, target);
-        let mut packet = payload.into_packet();
+        let mut packet: Box<[u8]> = payload.as_slice().into();
         let mut flows = lock(&self.flows);
         if let Some(open) = flows.get(&key) {
             match open.try_send(packet) {
@@ -169,7 +170,7 @@ impl UdpAssoc for Assoc {
         if flows.len() >= self.inner.nat.max_flows && !flows.contains_key(&key) {
             return;
         }
-        let idle = idle_for(target.port(), packet.as_slice());
+        let idle = idle_for(target.port(), &packet);
         let (queue, queued) = mpsc::channel(PENDING_CAPACITY);
         let _ = queue.try_send(packet);
         flows.insert(key, queue.clone());
@@ -205,7 +206,7 @@ impl Drop for Assoc {
 struct Listed {
     flows: Flows,
     key: Key,
-    queue: mpsc::Sender<PacketBuf>,
+    queue: mpsc::Sender<Box<[u8]>>,
 }
 
 impl Drop for Listed {
@@ -231,7 +232,7 @@ struct UdpTask {
 }
 
 impl UdpTask {
-    async fn run(self, mut queued: mpsc::Receiver<PacketBuf>) {
+    async fn run(self, mut queued: mpsc::Receiver<Box<[u8]>>) {
         let set_up = async {
             let admitted = admit(&self.inner, self.meta.clone()).await?;
             match connect_udp(&admitted).await {
@@ -279,7 +280,7 @@ async fn connect_udp(admitted: &Admitted) -> io::Result<UdpSocket> {
 
 async fn exchange(
     socket: &UdpSocket,
-    queued: &mut mpsc::Receiver<PacketBuf>,
+    queued: &mut mpsc::Receiver<Box<[u8]>>,
     reply: &dyn UdpReply,
     tracked: &Arc<Tracked>,
     target: SocketAddr,
@@ -292,7 +293,7 @@ async fn exchange(
             packet = queued.recv() => {
                 let Some(packet) = packet else { return };
                 // A refused datagram is lost like any other; the service may come up later.
-                if let Ok(sent) = socket.send(packet.as_slice()).await {
+                if let Ok(sent) = socket.send(&packet).await {
                     tracked.uploaded(sent as u64);
                 }
             }
@@ -312,7 +313,10 @@ async fn exchange(
                     Err(_) => {}
                 }
             }
-            () = sleep_until(deadline) => return,
+            () = sleep_until(deadline) => {
+                tracked.record.set_end(ConnEnd::new(EndReason::Timeout));
+                return;
+            }
         }
         deadline = Instant::now() + idle;
     }

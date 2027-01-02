@@ -4,6 +4,7 @@ use std::path::Path;
 use super::heads::{HeadConditionsDef, REQUEST_HEAD, RESPONSE_HEAD};
 use super::issue::LineError;
 use super::module::is_url;
+use super::modules::ModulePermissions;
 use super::pattern::check_pattern;
 use super::text::{key_value, quote, split_fields};
 
@@ -98,11 +99,14 @@ pub struct ScriptDef {
     pub full_header: bool,
     /// Bytes, -1 for as much as the engine allows, 0 when the line does not say.
     pub max_size: i64,
+    /// The line's format sets a body no size limit, which counts where `max_size` is 0.
+    pub any_size: bool,
     pub cronexp: String,
     pub event: String,
     /// Seconds as written, positive and finite; the caller caps them for the kind.
     pub timeout: Option<f64>,
     pub argument: Option<serde_json::Value>,
+    pub permissions: ModulePermissions,
 }
 
 impl ScriptDef {
@@ -118,12 +122,24 @@ impl ScriptDef {
             body_mode: ScriptBodyMode::Text,
             full_header: false,
             max_size: 0,
+            any_size: false,
             cronexp: String::new(),
             event: String::new(),
             timeout: None,
             argument: None,
+            permissions: ModulePermissions::default(),
         }
         .named()
+    }
+
+    pub(crate) fn set_format_defaults(&mut self, http: f64) {
+        let default = if self.kind.is_task() { 300.0 } else { http };
+        self.timeout.get_or_insert(default);
+        self.any_size = true;
+    }
+
+    pub(crate) fn set_loon_defaults(&mut self) {
+        self.set_format_defaults(20.0);
     }
 
     pub(crate) fn named(mut self) -> ScriptDef {
@@ -163,7 +179,7 @@ pub(crate) fn max_size(text: &str) -> Option<i64> {
 
 /// Reads Surge's line and Loon's legacy one.
 pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
-    let (name, kind, params) = split_script_line(line)?;
+    let (name, kind, params, is_loon) = split_script_line(line)?;
     let param = |key: &str| params.get(key).cloned().unwrap_or_default();
     let kind = ScriptKind::from_name(&kind).ok_or_else(|| match kind.as_str() {
         LOON_NETWORK_CHANGED => {
@@ -212,6 +228,9 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
     } else if let Some(text) = params.get("argument") {
         script.argument = Some(serde_json::Value::String(text.clone()));
     }
+    if is_loon {
+        script.set_loon_defaults();
+    }
     Ok(script)
 }
 
@@ -241,7 +260,7 @@ impl ScriptDef {
 
 /// A line with a type parameter is Surge's form, so that a name may start with
 /// a type; any other is Loon's legacy one.
-pub(crate) fn split_script_line(line: &str) -> Result<(String, String, Params), LineError> {
+pub(crate) fn split_script_line(line: &str) -> Result<(String, String, Params, bool), LineError> {
     let (name, rest) = match line.split_once('=') {
         Some((name, rest)) => (Some(name), Some(rest)),
         None => (None, None),
@@ -267,11 +286,14 @@ pub(crate) fn split_script_line(line: &str) -> Result<(String, String, Params), 
     if kind.is_empty() {
         kind = "generic".to_string();
     }
-    Ok((name.trim().to_string(), kind, params))
+    Ok((name.trim().to_string(), kind, params, false))
 }
 
 /// Files the value after the type where Surge's form keeps it.
-fn split_legacy_script(kind: &str, rest: &str) -> Result<(String, String, Params), LineError> {
+fn split_legacy_script(
+    kind: &str,
+    rest: &str,
+) -> Result<(String, String, Params, bool), LineError> {
     let fields = split_fields(rest)?;
     let mut value = String::new();
     let mut from = 0;
@@ -320,7 +342,7 @@ fn split_legacy_script(kind: &str, rest: &str) -> Result<(String, String, Params
             }
         }
     }
-    Ok((name, kind, params))
+    Ok((name, kind, params, true))
 }
 
 /// Splits on the commas outside quotes, groups and character classes, so an

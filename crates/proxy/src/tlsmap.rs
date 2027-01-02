@@ -150,6 +150,7 @@ pub(crate) fn tls_options(
         skip_cert_verify: tls.skip_cert_verify,
         tls13_only: false,
         name_cert_verify: non_empty(&tls.name_cert_verify),
+        any_cert_name: false,
         fingerprint: non_empty(&tls.fingerprint),
         certificate,
         private_key,

@@ -16,14 +16,14 @@ use super::{
     HostLine, IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput, ModuleLine,
     ModuleMeta, ModuleOff, ResourceKind, Unreadable,
 };
-use crate::mitm::rules::mime_by_extension;
 use crate::mitm::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, split_script_line,
 };
 use crate::mitm::text::unquote;
 use crate::mitm::{
-    BodyActionDef, MapLocalBody, MapLocalDef, Read, ScriptKind, host_items, parse_body_rewrite,
-    parse_header_rewrite, parse_map_local, parse_script, parse_url_rewrite, source_items,
+    BodyActionDef, HeaderRewriteDef, MapLocalBody, MapLocalDef, Read, ScriptKind, host_items,
+    parse_body_rewrite, parse_header_rewrite, parse_map_local, parse_script, parse_url_rewrite,
+    source_items,
 };
 
 /// Surge's stand-in for the router of the network in use, which only a redirect can name.
@@ -206,7 +206,7 @@ pub(super) fn read_lines(lines: &[&str], input: &ModuleInput<'_>) -> ModuleDef {
             match qx::kind(line) {
                 Some(kind) => reader.read_qx(kind, line, number),
                 None if reader.def.format == ModuleFormat::QuantumultX => {
-                    reader.ignore(number, IgnoreReason::Unreadable, None)
+                    reader.read_surge_in_qx(line, number)
                 }
                 None => reader.ignore(number, IgnoreReason::Section, None),
             }
@@ -333,11 +333,15 @@ impl<'a> Reader<'a> {
     pub(super) fn note_refused(
         &mut self,
         line: u32,
-        read: Result<(), Refused>,
+        read: Result<Vec<String>, Refused>,
         setting: Option<String>,
     ) {
         match read {
-            Ok(()) => {}
+            Ok(left_out) => {
+                for detail in left_out {
+                    self.ignore(line, IgnoreReason::Unreadable, Some(detail));
+                }
+            }
             Err(Refused::Setting) => self.ignore(line, IgnoreReason::Setting, setting),
             Err(Refused::Unreadable(detail)) => {
                 self.ignore(line, IgnoreReason::Unreadable, Some(detail));
@@ -365,7 +369,7 @@ impl<'a> Reader<'a> {
             "url rewrite" => lists.url_rewrite.push(at(number, parse_url_rewrite(line))),
             "header rewrite" => lists
                 .header_rewrite
-                .push(at(number, parse_header_rewrite(line))),
+                .push(at(number, read_header_rewrite(line))),
             "body rewrite" => lists
                 .body_rewrite
                 .push(at(number, parse_body_rewrite(line))),
@@ -382,8 +386,9 @@ impl<'a> Reader<'a> {
                 Err((reason, detail)) => self.ignore(number, reason, detail),
             },
             "rewrite_local" | "filter_local" | "task_local" => match qx::kind(line) {
-                Some(qx::Kind::Mitm) | None => self.ignore(number, IgnoreReason::Unreadable, None),
+                Some(qx::Kind::Mitm) => self.ignore(number, IgnoreReason::Unreadable, None),
                 Some(kind) => self.read_qx(kind, line, number),
+                None => self.read_surge_in_qx(line, number),
             },
             "http_backend" => self.ignore(number, IgnoreReason::AppOnly, None),
             "server_local" | "policy" => self.ignore(number, IgnoreReason::Proxies, None),
@@ -524,6 +529,22 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A Surge rule or `pattern - reject`; a bare URL is not the rule set it is in Loon.
+    fn read_surge_in_qx(&mut self, line: &str, number: u32) {
+        if !is_url(line)
+            && let Ok(def) = self.rules.read(line)
+        {
+            self.def.rules.push(at(number, def));
+        } else if line.split_whitespace().nth(1) == Some("-")
+            && let Ok(def) = parse_url_rewrite(line)
+            && def.action.rejects()
+        {
+            self.def.lists.url_rewrite.push(at(number, Ok(def)));
+        } else {
+            self.ignore(number, IgnoreReason::Unreadable, None);
+        }
+    }
+
     /// A new-syntax Loon line, read with the arguments as typed values.
     fn read_new(&mut self, line: &str, number: u32, is_script: bool) {
         match loon::read_new(line, &self.arguments, is_script) {
@@ -558,6 +579,7 @@ impl<'a> Reader<'a> {
                     self.def.lists.request_body_mock.push(at(number, read));
                 }
             }
+            Out::Without((reason, detail)) => self.ignore(number, reason, detail),
             Out::Script(mut def) => {
                 if let Some(file) = self.locate(&def.path, ResourceKind::Script, number) {
                     def.path = file;
@@ -598,11 +620,6 @@ impl<'a> Reader<'a> {
         let Some(path) = self.locate(&local.data.clone(), ResourceKind::MapLocal, number) else {
             return false;
         };
-        if is_url(&path) {
-            let without_query = path.split(['?', '#']).next().unwrap_or_default();
-            local.content_type =
-                mime_by_extension(without_query).unwrap_or("application/octet-stream");
-        }
         local.data = path;
         true
     }
@@ -615,7 +632,7 @@ impl<'a> Reader<'a> {
             return;
         }
         let declared = match split_script_line(line) {
-            Ok((_, kind, _)) => ScriptKind::from_name(&kind).is_some() || kind.contains('{'),
+            Ok((_, kind, ..)) => ScriptKind::from_name(&kind).is_some() || kind.contains('{'),
             Err(_) => line.contains('{'),
         };
         if declared {
@@ -625,8 +642,8 @@ impl<'a> Reader<'a> {
 
     fn read_script(&mut self, line: &str, raw: &str, number: u32) {
         let mut legacy = false;
-        if let Ok((_, kind, params)) = split_script_line(line) {
-            legacy = !params.contains_key("type");
+        if let Ok((_, kind, params, is_loon)) = split_script_line(line) {
+            legacy = is_loon;
             let param = |key: &str| params.get(key).map(String::as_str);
             let off = |key: &str| param(key).is_some_and(|on| on.eq_ignore_ascii_case("false"));
             let refused = match kind.as_str() {
@@ -712,6 +729,13 @@ impl<'a> Reader<'a> {
         }
         self.def.lists.skip_server_cert_verify = Some(ModuleLine { line, def: hosts });
     }
+}
+
+fn read_header_rewrite(line: &str) -> Read<HeaderRewriteDef> {
+    parse_header_rewrite(line).or_else(|err| match qx::rewrite(line) {
+        Ok(Out::Header(read)) => read,
+        _ => Err(err),
+    })
 }
 
 fn at<T>(line: u32, def: T) -> ModuleLine<T> {

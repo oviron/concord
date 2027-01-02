@@ -24,7 +24,7 @@ use crate::wire::{
     FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, L4Checksum, MAX_SACK_BLOCKS, TCP_HEADER, TcpOptions,
     TcpSegment, ip_header_len,
 };
-use rate::{Delivery, Stamp};
+use rate::{Delivery, PaceNanos, Stamp};
 
 /// A reset for the peer: a connection's own, or the answer to a segment it cannot take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,8 +273,7 @@ pub(crate) struct Tcb {
     max_inflight: u32,
     last_send: u64,
     delivery: Delivery,
-    /// Nanoseconds, on the same clock as `now`.
-    pace_next: u64,
+    pace_next: PaceNanos,
     pace_at: Option<u64>,
     segs_out: u64,
 
@@ -374,7 +373,7 @@ impl Tcb {
             max_inflight: 0,
             last_send: now,
             delivery: Delivery::default(),
-            pace_next: now * 1000,
+            pace_next: PaceNanos::from_micros(now),
             pace_at: None,
             segs_out: 0,
             rto_at: None,

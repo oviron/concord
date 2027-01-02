@@ -16,10 +16,12 @@ use concord_common::pressure::MemoryPressure;
 use tokio::time::Instant;
 
 mod arbiter;
+mod budget;
 mod host;
 mod sampler;
 mod watchdog;
 pub(crate) use arbiter::PressureArbiter;
+pub(crate) use budget::HostBudget;
 pub(crate) use host::release_shared_pools;
 pub(crate) use watchdog::{Memory, WatchdogPlan};
 
@@ -91,11 +93,16 @@ pub(crate) enum PolicyResolution {
 pub(crate) enum ActivePolicy {
     MemoryLimit(u64),
     Available,
+    Host(Thresholds),
 }
 
 /// What of a memory limit the watchdog acts at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Thresholds {
+    pub limit: u64,
     pub trigger: u64,
+    /// Once triggered, usage has to fall below this before the line triggers again.
+    pub rearm: u64,
     pub armed: u64,
     pub resume: u64,
 }
@@ -103,9 +110,12 @@ pub(crate) struct Thresholds {
 impl Thresholds {
     pub(crate) fn below(limit: u64, margin: u64) -> Self {
         let margin = margin.min(limit);
+        let armed = limit.saturating_sub(margin.saturating_mul(2));
         Self {
+            limit,
             trigger: limit - margin,
-            armed: limit.saturating_sub(margin.saturating_mul(2)),
+            rearm: armed,
+            armed,
             resume: limit.saturating_sub(margin.saturating_mul(4)),
         }
     }
@@ -113,13 +123,17 @@ impl Thresholds {
 
 impl ActivePolicy {
     /// `sing-box v1.15.0-alpha.13` `service/oomkiller/policy.go:44-62`. Its iOS NetworkExtension
-    /// mode needs no branch here: that host's profile carries the limit.
+    /// mode is `host` here.
     pub(crate) fn select(
         config: WatchdogConfig,
+        host: Option<Thresholds>,
         available_supported: impl FnOnce() -> bool,
     ) -> PolicyResolution {
         if !config.enabled {
             return PolicyResolution::Disable;
+        }
+        if let Some(lines) = host {
+            return PolicyResolution::Run(ActivePolicy::Host(lines));
         }
         if config.memory_limit > 0 {
             return PolicyResolution::Run(ActivePolicy::MemoryLimit(config.memory_limit));
@@ -134,6 +148,7 @@ impl ActivePolicy {
     pub(crate) fn limit(self) -> Option<u64> {
         match self {
             ActivePolicy::MemoryLimit(limit) => Some(limit),
+            ActivePolicy::Host(lines) => Some(lines.limit),
             ActivePolicy::Available => None,
         }
     }
@@ -217,6 +232,7 @@ pub(crate) struct WatchdogCore {
     config: WatchdogConfig,
     policy: ActivePolicy,
     state: WatchdogState,
+    pressure: MemoryPressure,
     interval: Duration,
     baseline: Option<(Instant, u64)>,
     force_min_interval: bool,
@@ -231,6 +247,7 @@ impl WatchdogCore {
             config,
             policy,
             state: WatchdogState::Normal,
+            pressure: MemoryPressure::None,
             interval: Duration::ZERO,
             baseline: None,
             force_min_interval: false,
@@ -242,7 +259,8 @@ impl WatchdogCore {
 
     #[cfg(test)]
     pub(crate) fn new(config: WatchdogConfig, available_supported: bool) -> Self {
-        let PolicyResolution::Run(policy) = ActivePolicy::select(config, || available_supported)
+        let PolicyResolution::Run(policy) =
+            ActivePolicy::select(config, None, || available_supported)
         else {
             panic!("test WatchdogCore::new requires a runnable policy");
         };
@@ -295,9 +313,13 @@ impl WatchdogCore {
         {
             triggered = true;
             rate_triggered = true;
-            self.state = WatchdogState::Triggered;
+            // A host's line still triggers for what comes after the connections this closes.
+            if !matches!(self.policy, ActivePolicy::Host(_)) {
+                self.state = WatchdogState::Triggered;
+            }
         }
-        let pressure = self.state.pressure();
+        let prev_pressure = self.pressure;
+        self.pressure = self.pressure_at(sample);
         let trigger = triggered.then(|| {
             let reason = if rate_triggered {
                 TriggerReason::Rate
@@ -312,38 +334,53 @@ impl WatchdogCore {
         });
         let idle_release = trigger.is_none() && self.check_idle_release(now, sample, connections);
         TickOutcome {
-            prev_pressure: prev_state.pressure(),
-            pressure,
+            prev_pressure,
+            pressure: self.pressure,
             trigger,
             idle_release,
             next_interval,
         }
     }
 
+    fn pressure_at(&self, sample: MemorySample) -> MemoryPressure {
+        match self.policy {
+            ActivePolicy::Host(lines) => sample
+                .usage
+                .map_or(self.pressure, |usage| lines.pressure_at(usage)),
+            ActivePolicy::MemoryLimit(_) | ActivePolicy::Available => self.state.pressure(),
+        }
+    }
+
+    fn limit_lines(&self) -> Option<Thresholds> {
+        match self.policy {
+            ActivePolicy::MemoryLimit(limit) => Some(self.limit_thresholds(limit)),
+            ActivePolicy::Host(lines) => Some(lines),
+            ActivePolicy::Available => None,
+        }
+    }
+
     fn next_state(&self, sample: MemorySample) -> WatchdogState {
-        let (should_trigger, should_arm) = match self.policy {
-            ActivePolicy::MemoryLimit(limit) => {
+        let (should_trigger, should_hold, should_arm) = match self.limit_lines() {
+            Some(lines) => {
                 let Some(usage) = sample.usage else {
                     return self.state;
                 };
-                let lines = self.limit_thresholds(limit);
-                (usage >= lines.trigger, usage >= lines.armed)
+                (
+                    usage >= lines.trigger,
+                    usage >= lines.rearm,
+                    usage >= lines.armed,
+                )
             }
-            ActivePolicy::Available => {
+            None => {
                 let Some(available) = sample.available else {
                     return self.state;
                 };
                 let (trigger, armed, _) = self.available_thresholds(sample.usage.unwrap_or(0));
-                (available <= trigger, available <= armed)
+                let should_arm = available <= armed;
+                (available <= trigger, should_arm, should_arm)
             }
         };
-        if self.state == WatchdogState::Triggered {
-            if should_arm {
-                WatchdogState::Triggered
-            } else {
-                WatchdogState::Normal
-            }
-        } else if should_trigger {
+        if should_trigger || self.state == WatchdogState::Triggered && should_hold {
             WatchdogState::Triggered
         } else if should_arm {
             WatchdogState::Armed
@@ -353,21 +390,12 @@ impl WatchdogCore {
     }
 
     fn below_resume(&self, sample: MemorySample) -> bool {
-        match self.policy {
-            ActivePolicy::MemoryLimit(limit) => {
-                let Some(usage) = sample.usage else {
-                    return true;
-                };
-                let Thresholds { resume, .. } = self.limit_thresholds(limit);
-                usage < resume
-            }
-            ActivePolicy::Available => match sample.available {
-                Some(available) => {
-                    let (_, _, resume) = self.available_thresholds(sample.usage.unwrap_or(0));
-                    available > resume
-                }
-                None => true,
-            },
+        match self.limit_lines() {
+            Some(lines) => sample.usage.is_none_or(|usage| usage < lines.resume),
+            None => sample.available.is_none_or(|available| {
+                let (_, _, resume) = self.available_thresholds(sample.usage.unwrap_or(0));
+                available > resume
+            }),
         }
     }
 

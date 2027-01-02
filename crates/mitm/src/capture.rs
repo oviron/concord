@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use concord_common::intercept::{ConnTag, RuleLabel};
+use concord_common::intercept::{ConnTag, MatchedRule};
 use concord_common::sync::{AtomicI64, AtomicU64, lock};
 use time::OffsetDateTime;
 
 use crate::capture_body::{decode_body, is_coded};
-use crate::limits::{Limits, PRESSURE_RELAY, Pressure};
+use crate::limits::Limits;
 use crate::script::HeaderList;
 
 pub use concord_proto::types::{
@@ -77,11 +77,10 @@ struct StoreInner {
 pub struct CaptureStore {
     on: AtomicBool,
     inner: Mutex<StoreInner>,
-    pressure: Arc<Pressure>,
 }
 
 impl CaptureStore {
-    pub fn new(pressure: Arc<Pressure>) -> Arc<CaptureStore> {
+    pub fn new() -> Arc<CaptureStore> {
         let defaults = Limits::defaults();
         Arc::new(CaptureStore {
             on: AtomicBool::new(false),
@@ -97,7 +96,6 @@ impl CaptureStore {
                 max_bytes: defaults.capture_bytes,
                 max_body: defaults.max_body_size,
             }),
-            pressure,
         })
     }
 
@@ -195,28 +193,6 @@ impl CaptureStore {
             (body.data.clone(), truncated, encoding, limit)
         };
         decode_body(&data, truncated, &encoding, limit, part, &left).map(Some)
-    }
-
-    /// Lets go of the bodies kept so far, which read as cut short.
-    pub fn shed(&self) {
-        let mut inner = lock(&self.inner);
-        let mut freed_total = 0;
-        for capture in &inner.records {
-            let mut record = lock(&capture.record);
-            let freed =
-                (record.request_body.data.capacity() + record.response_body.data.capacity()) as i64;
-            record.request_body = KeptBody {
-                truncated: true,
-                ..KeptBody::default()
-            };
-            record.response_body = KeptBody {
-                truncated: true,
-                ..KeptBody::default()
-            };
-            capture.size.fetch_sub(freed, Ordering::Relaxed);
-            freed_total += freed;
-        }
-        inner.bytes -= freed_total;
     }
 
     pub fn begin(
@@ -454,10 +430,7 @@ impl Capture {
                 &mut record.request_body
             };
             let mut take = data.len() as i64;
-            if self.store.pressure.level() >= PRESSURE_RELAY
-                || self.dropped.load(Ordering::Relaxed)
-                || body.truncated
-            {
+            if self.dropped.load(Ordering::Relaxed) || body.truncated {
                 take = 0;
             } else {
                 take = take.min(self.body_limit - body.data.len() as i64);
@@ -561,10 +534,10 @@ impl Cap {
         }
     }
 
-    pub fn routed(&self, chain: &[Arc<str>], rule: Option<&RuleLabel>) {
+    pub fn routed(&self, chain: &[Arc<str>], rule: Option<&MatchedRule>) {
         if let Some(c) = &self.capture {
             let note = RouteNote {
-                rule: rule.map_or_else(String::new, |rule| rule.name.to_string()),
+                rule: rule.map_or_else(String::new, |rule| rule.type_name.to_string()),
                 rule_payload: rule.map_or_else(String::new, |rule| rule.payload.to_string()),
                 chains: chain.iter().map(ToString::to_string).collect(),
             };
@@ -700,11 +673,10 @@ impl CaptureStore {
 mod tests {
     use super::*;
 
-    fn store() -> (Arc<Pressure>, Arc<CaptureStore>) {
-        let pressure = Arc::new(Pressure::default());
-        let store = CaptureStore::new(pressure.clone());
+    fn store() -> Arc<CaptureStore> {
+        let store = CaptureStore::new();
         store.set_capture(true);
-        (pressure, store)
+        store
     }
 
     fn conn(id: &str) -> Arc<ConnTag> {
@@ -720,7 +692,7 @@ mod tests {
 
     #[test]
     fn exchanges_are_filed_under_the_connection_they_went_out_on() {
-        let (_, store) = store();
+        let store = store();
         let a = begin(&store, "https://a.test/1");
         let b = begin(&store, "https://a.test/2");
         a.attach(Some(&conn("c1")));
@@ -738,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_retargeted_request_keeps_the_original_url() {
-        let (_, store) = store();
+        let store = store();
         let cap = begin(&store, "https://a.test/old");
         cap.retargeted("https://a.test/new");
         let exchange = store.find(cap.id().unwrap()).unwrap();
@@ -749,7 +721,7 @@ mod tests {
     #[test]
     fn the_oldest_goes_first_past_the_entry_limit() {
         let defaults = Limits::defaults();
-        let (_, store) = store();
+        let store = store();
         store.limit(2, defaults.capture_bytes, defaults.max_body_size);
         let caps: Vec<Cap> = (0..3)
             .map(|i| begin(&store, &format!("https://a.test/{i}")))
@@ -771,7 +743,7 @@ mod tests {
     #[test]
     fn bodies_are_kept_up_to_the_limit_and_never_resume() {
         let defaults = Limits::defaults();
-        let (_, store) = store();
+        let store = store();
         store.limit(10, defaults.capture_bytes, 8);
         let cap = begin(&store, "https://a.test/");
         cap.keep_response(b"12345");
@@ -791,31 +763,8 @@ mod tests {
     }
 
     #[test]
-    fn pressure_leaves_bodies_out_and_sheds_what_was_kept() {
-        let (pressure, store) = store();
-        let cap = begin(&store, "https://a.test/");
-        cap.keep_request(b"kept");
-        assert!(pressure.set(PRESSURE_RELAY));
-        store.shed();
-        let body = store
-            .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
-            .unwrap()
-            .unwrap();
-        assert!(body.data.is_empty() && body.truncated);
-        cap.keep_request(b"more");
-        assert!(
-            store
-                .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
-                .unwrap()
-                .unwrap()
-                .data
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn a_declared_length_no_buffer_can_take_grows_by_what_is_kept() {
-        let (_, store) = store();
+        let store = store();
         store.limit(2, i64::MAX, i64::MAX);
         let cap = begin(&store, "https://a.test/");
         cap.set_request_length(i64::MAX);
@@ -829,22 +778,19 @@ mod tests {
 
     #[test]
     fn the_memory_a_body_holds_is_counted() {
-        let (_, store) = store();
+        let store = store();
         let cap = begin(&store, "https://a.test/");
         let before = cap.held_bytes();
         cap.set_request_length(1000);
         cap.keep_request(&[7u8; 100]);
         assert!(cap.held_bytes() - before >= 1000);
         assert_eq!(store.tracked_bytes(), cap.held_bytes());
-        store.shed();
-        assert_eq!(store.tracked_bytes(), cap.held_bytes());
-        assert!(cap.held_bytes() <= before + 1);
     }
 
     #[test]
     fn the_byte_limit_drops_the_oldest() {
         let defaults = Limits::defaults();
-        let (_, store) = store();
+        let store = store();
         store.limit(100, 3 * EXCHANGE_OVERHEAD, defaults.max_body_size);
         let first = begin(&store, "https://a.test/1");
         for i in 0..4 {
@@ -856,7 +802,7 @@ mod tests {
 
     #[test]
     fn an_exchange_names_its_reason_actions_and_answer() {
-        let (_, store) = store();
+        let store = store();
         let cap = begin(&store, "https://a.test/");
         cap.responded(200, || {
             HeaderList::from([("Content-Length".to_string(), vec!["3".to_string()])])
@@ -881,7 +827,7 @@ mod tests {
 
     #[test]
     fn incremental_note_footprint_eviction_and_exchanges_match_full_recomputation() {
-        let (_, cap_store) = store();
+        let cap_store = store();
         let cap = begin(&cap_store, "https://a.test/many");
         cap.attach(Some(&conn("c1")));
         cap.responded(200, || {
@@ -909,7 +855,7 @@ mod tests {
         assert_eq!(via_list.len(), 1);
         assert_eq!(format!("{:?}", via_list[0]), format!("{via_find:?}"));
 
-        let (_, evict_store) = store();
+        let evict_store = store();
         let first = begin(&evict_store, "https://a.test/first");
         let second = begin(&evict_store, "https://a.test/second");
         let combined = first.held_bytes() + second.held_bytes();

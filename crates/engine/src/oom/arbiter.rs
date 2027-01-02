@@ -7,13 +7,17 @@ use std::time::Duration;
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
-use concord_mitm::{PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use concord_mitm::MemoryGauge;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::HostBudget;
+use super::host::release_shared_pools;
 use crate::engine::{Claim, Lifecycle, MitmService};
 
+/// How long a host's signal stands, as no system says when the pressure it told of is over, and
+/// how long a level that rises again leaves refilled caches alone.
 const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
 /// What a host reports as `core.setPressure` takes it.
@@ -22,14 +26,6 @@ fn reported(level: i32) -> MemoryPressure {
         ..=0 => MemoryPressure::None,
         1 => MemoryPressure::Warning,
         2.. => MemoryPressure::Critical,
-    }
-}
-
-fn to_mitm_level(level: MemoryPressure) -> u8 {
-    match level {
-        MemoryPressure::None => PRESSURE_NONE,
-        MemoryPressure::Warning => PRESSURE_NO_SCRIPTS,
-        MemoryPressure::Critical => PRESSURE_RELAY,
     }
 }
 
@@ -44,10 +40,19 @@ impl Drop for HostHold {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Release {
+    Nothing,
+    Pools,
+    Caches,
+}
+
 #[derive(Default)]
 pub(super) struct Levels {
     host: Option<HostHold>,
     watchdog: MemoryPressure,
+    published: MemoryPressure,
+    caches_released: Option<Instant>,
 }
 
 impl Levels {
@@ -86,8 +91,7 @@ pub(crate) struct PressureArbiter {
     wake: Arc<Notify>,
     mitm: Arc<MitmService>,
     tasks: Tasks,
-    /// On a host with a memory budget MITM goes on until the watchdog triggers.
-    has_budget: bool,
+    budget: Option<Arc<HostBudget>>,
 }
 
 impl PressureArbiter {
@@ -95,7 +99,7 @@ impl PressureArbiter {
         mitm: Arc<MitmService>,
         tasks: Tasks,
         life: Arc<Lifecycle>,
-        has_budget: bool,
+        budget: Option<HostBudget>,
     ) -> Self {
         Self {
             life,
@@ -104,15 +108,18 @@ impl PressureArbiter {
             wake: Arc::default(),
             mitm,
             tasks,
-            has_budget,
+            budget: budget.map(Arc::new),
         }
     }
 
-    fn mitm_level(&self, levels: &Levels) -> u8 {
-        if self.has_budget && levels.watchdog < MemoryPressure::Critical {
-            return PRESSURE_NONE;
-        }
-        to_mitm_level(levels.effective())
+    pub(crate) fn budget(&self) -> Option<&HostBudget> {
+        self.budget.as_deref()
+    }
+
+    pub(crate) fn gauge(self: &Arc<Self>) -> Option<Arc<dyn MemoryGauge>> {
+        let budget = self.budget.clone()?;
+        let arbiter = Arc::downgrade(self);
+        Some(Arc::new(BudgetGauge { budget, arbiter }))
     }
 
     pub(super) fn wake(&self) -> &Arc<Notify> {
@@ -121,36 +128,59 @@ impl PressureArbiter {
 
     /// Work that found the process where the watchdog arms. Between two samples of an unarmed
     /// watchdog it can go far past that; an armed one keeps its own pace.
-    pub(crate) fn line_reached(&self) {
+    fn line_reached(&self) {
         if lock(&self.levels).watchdog == MemoryPressure::None {
             self.wake.notify_one();
         }
     }
 
-    fn publish_locked(&self, levels: &Levels) {
-        self.publisher.set(levels.effective());
-        self.mitm.apply_effective_pressure(self.mitm_level(levels));
+    fn publish_locked(&self, levels: &mut Levels, release: Release) {
+        let level = levels.effective();
+        let before = std::mem::replace(&mut levels.published, level);
+        if level != before {
+            self.publisher.set(level);
+            self.mitm.set_pressure(level);
+        }
+        let is_due = levels
+            .caches_released
+            .is_none_or(|at| at.elapsed() >= PRESSURE_HOLD);
+        let release = if level > before && is_due {
+            Release::Caches
+        } else {
+            release
+        };
+        if release == Release::Caches {
+            levels.caches_released = Some(Instant::now());
+            self.mitm.release_caches();
+        }
+        if release > Release::Nothing {
+            release_shared_pools();
+            self.tasks
+                .spawn_blocking(concord_platform::release_free_memory);
+        }
+    }
+
+    fn clear_locked(&self, levels: &mut Levels) {
+        levels.host = None;
+        levels.watchdog = MemoryPressure::None;
+        self.publish_locked(levels, Release::Nothing);
     }
 
     /// Claims the lifetime and clears in one hold of `levels`, after any action under way.
     pub(crate) fn seal(&self) -> Option<Claim> {
         let mut levels = lock(&self.levels);
         let claim = self.life.claim()?;
-        *levels = Levels::default();
-        self.publish_locked(&levels);
+        self.clear_locked(&mut levels);
         Some(claim)
     }
 
     pub(crate) fn clear(&self) {
-        let mut levels = lock(&self.levels);
-        *levels = Levels::default();
-        self.publish_locked(&levels);
+        self.clear_locked(&mut lock(&self.levels));
     }
 
-    pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
+    pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(MemoryPressure) -> T) -> T {
         let levels = lock(&self.levels);
-        self.publisher.set(levels.effective());
-        swap(self.mitm_level(&levels))
+        swap(levels.effective())
     }
 
     /// The token check and synchronous effects share the lock used by revocation and `clear`.
@@ -166,37 +196,70 @@ impl PressureArbiter {
         Some(action(&mut levels))
     }
 
-    pub(super) fn write_watchdog_locked(&self, levels: &mut Levels, level: MemoryPressure) {
+    pub(super) fn write_watchdog_locked(
+        &self,
+        levels: &mut Levels,
+        level: MemoryPressure,
+        release: Release,
+    ) {
         levels.watchdog = level;
-        self.publish_locked(levels);
+        self.publish_locked(levels, release);
     }
 
     pub(super) fn retire_watchdog(&self, stop: &CancellationToken) {
         let mut levels = lock(&self.levels);
         stop.cancel();
-        self.write_watchdog_locked(&mut levels, MemoryPressure::None);
+        self.write_watchdog_locked(&mut levels, MemoryPressure::None, Release::Nothing);
     }
 
-    pub(crate) fn set_host_with_actions(self: &Arc<Self>, level: i32, on_pressure: impl FnOnce()) {
+    /// Whether the signal counts: it tells of pressure, and the lifetime is open. With a budget it
+    /// is no level of its own, as `sing-box v1.15.0-alpha.13`
+    /// `service/oomkiller/timer_darwin.go:5-16` releases memory on it and polls.
+    pub(super) fn set_host(self: &Arc<Self>, level: i32) -> bool {
         let level = reported(level);
-        let held = {
-            let mut levels = lock(&self.levels);
-            if !self.life.is_open() {
-                return;
-            }
-            let held = levels
-                .hold_host(level)
-                .map(|stop| (Instant::now() + PRESSURE_HOLD, stop));
-            self.publish_locked(&levels);
-            held
-        };
-        if let Some((deadline, stop)) = held {
+        let mut levels = lock(&self.levels);
+        if level == MemoryPressure::None || !self.life.is_open() {
+            return false;
+        }
+        if self.budget.is_some() {
+            self.publish_locked(&mut levels, Release::Caches);
+            return true;
+        }
+        let held = levels.hold_host(level);
+        self.publish_locked(&mut levels, Release::Nothing);
+        drop(levels);
+        if let Some(stop) = held {
+            let deadline = Instant::now() + PRESSURE_HOLD;
             self.tasks
                 .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), deadline, stop));
         }
-        if level != MemoryPressure::None {
-            on_pressure();
+        true
+    }
+}
+
+struct BudgetGauge {
+    budget: Arc<HostBudget>,
+    arbiter: Weak<PressureArbiter>,
+}
+
+impl MemoryGauge for BudgetGauge {
+    fn left(&self) -> Option<u64> {
+        self.pressure_with(0);
+        let reach = concord_platform::process_memory_reach()?;
+        Some(self.budget.lines().trigger.saturating_sub(reach))
+    }
+
+    fn pressure_with(&self, more: u64) -> MemoryPressure {
+        let Some(used) = concord_platform::process_memory_footprint() else {
+            return MemoryPressure::None;
+        };
+        let level = self.budget.lines().pressure_at(used.saturating_add(more));
+        if level > MemoryPressure::None
+            && let Some(arbiter) = self.arbiter.upgrade()
+        {
+            arbiter.line_reached();
         }
+        level
     }
 }
 
@@ -218,6 +281,6 @@ async fn run_host_hold_timer(
     let mut levels = lock(&arbiter.levels);
     if !stop.is_cancelled() {
         levels.host = None;
-        arbiter.publish_locked(&levels);
+        arbiter.publish_locked(&mut levels, Release::Nothing);
     }
 }

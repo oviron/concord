@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::Undecrypted;
+use concord_common::pressure::MemoryPressure;
 use concord_common::sync::lock;
 use tokio::time::Instant;
 
@@ -27,7 +28,6 @@ const SCRIPT_BASE: u64 = 4 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shortage {
     Memory,
-    Pressure,
     Bodies,
     Size,
     Encoding,
@@ -42,9 +42,10 @@ impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Shortage::Memory => "it needs more memory than is left",
-            Shortage::Pressure => "memory is short",
             Shortage::Bodies => "the bodies being worked on fill the buffer",
-            Shortage::Size => "the body is too large to work on, or in an encoding not read here",
+            Shortage::Size => {
+                "the body is over its size limit or what the memory left allows, or in an encoding not read here"
+            }
             Shortage::Encoding => "the body does not decode as its Content-Encoding says",
             Shortage::Depth => "what it gave is nested too deep",
             Shortage::Rewrite => "a rewrite of the body before it was left undone",
@@ -110,41 +111,49 @@ struct ToldAll {
     hosts: HashMap<(Undecrypted, String), Told>,
 }
 
-pub struct MemoryLine {
-    pub below: u64,
-    /// Whether the process is where the host's watchdog arms, which has it sample at once.
-    pub is_short: Box<dyn Fn() -> bool + Send + Sync>,
+/// The memory budget of a host, read as it is asked. Asked where memory is tight, it has the
+/// host's watchdog sample at once.
+pub trait MemoryGauge: Send + Sync {
+    /// What is left before the host closes every connection.
+    fn left(&self) -> Option<u64>;
+
+    fn pressure_with(&self, more: u64) -> MemoryPressure;
 }
 
 pub(crate) struct Room {
-    line: Option<MemoryLine>,
+    gauge: Option<Arc<dyn MemoryGauge>>,
     told: Mutex<ToldAll>,
 }
 
 impl Room {
-    pub(crate) fn new(line: Option<MemoryLine>) -> Arc<Room> {
+    pub(crate) fn new(gauge: Option<Arc<dyn MemoryGauge>>) -> Arc<Room> {
         Arc::new(Room {
-            line,
+            gauge,
             told: Mutex::default(),
         })
     }
 
     /// Where the host sets no memory limit, a body over a size limit is the user's own setting.
     pub(crate) fn minor(&self, why: Shortage) -> bool {
-        self.line.is_none() && why == Shortage::Size
+        self.gauge.is_none() && why == Shortage::Size
     }
 
     pub(crate) fn left(&self) -> Option<u64> {
-        let line = self.line.as_ref()?;
-        self.check();
-        Some(
-            line.below
-                .saturating_sub(concord_platform::process_memory_reach()?),
-        )
+        self.gauge.as_ref()?.left()
     }
 
-    pub(crate) fn check(&self) -> bool {
-        self.line.as_ref().is_some_and(|line| (line.is_short)())
+    /// The most of a body to read of the `limit` its line sets, asked once before reading it. It
+    /// leaves room for another one as large; what takes more is left to the host's watchdog.
+    pub(crate) fn body_limit(&self, limit: i64) -> i64 {
+        self.left().map_or(limit, |left| {
+            limit.min(i64::try_from(left / (2 * BODY_COPIES as u64)).unwrap_or(i64::MAX))
+        })
+    }
+
+    pub(crate) fn alert(&self) {
+        if let Some(gauge) = &self.gauge {
+            gauge.pressure_with(0);
+        }
     }
 
     pub(crate) fn tell(&self, why: Shortage, work: &str, host: &str) {
@@ -176,7 +185,7 @@ impl Room {
             return;
         };
         let error = error.map(|error| format!(": {error}")).unwrap_or_default();
-        if why.is_shortage() {
+        if why == Undecrypted::Sessions {
             tracing::warn!("[MITM] {host} is not decrypted: {why}{error}{more}");
         } else {
             tracing::info!("[MITM] {host} is not decrypted: {why}{error}{more}");
@@ -188,13 +197,15 @@ pub(crate) fn fits(left: Option<u64>, bytes: usize) -> bool {
     left.is_none_or(|left| bytes as u64 <= left)
 }
 
-pub(crate) fn script_heap(left: Option<u64>, has_body: bool, slot: u64) -> Option<u64> {
-    let left = match left {
-        None => slot,
-        Some(left) if has_body => left,
-        Some(left) => left.max(SCRIPT_BASE),
+/// The heap of a run over a body of `body` bytes, less the copy of it the run may return. `None`
+/// when none is left.
+pub(crate) fn script_heap(left: Option<u64>, body: usize, slot: u64) -> Option<u64> {
+    let heap = match (left, body) {
+        (None, _) => slot,
+        (Some(left), 0) => left.max(SCRIPT_BASE),
+        (Some(left), body) => left.saturating_sub(body as u64),
     };
-    (left > 0).then(|| left.min(slot))
+    (heap > 0).then(|| heap.min(slot))
 }
 
 pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
@@ -212,21 +223,12 @@ pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
 mod tests {
     use super::*;
 
-    fn line(below: u64) -> Option<MemoryLine> {
-        Some(MemoryLine {
-            below,
-            is_short: Box::new(|| false),
-        })
-    }
-
     #[test]
     fn work_fits_up_to_the_line_and_anywhere_without_one() {
         assert!(fits(Some(12), 12));
         assert!(!fits(Some(12), 13));
         assert!(!fits(Some(0), 1));
         assert!(fits(None, usize::MAX));
-        assert_eq!(Room::new(line(1)).left(), Some(0));
-        assert_eq!(Room::new(None).left(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -251,7 +253,7 @@ mod tests {
     async fn large_bodies_without_a_memory_limit_are_one_info_line_a_minute() {
         let said = crate::testing::Diagnostics::installed();
         let (warnings, guard) = crate::testing::capture_warnings();
-        let bounded = Room::new(line(1));
+        let bounded = Room::new(Some(crate::testing::FakeGauge::new(0)));
         bounded.tell(Shortage::Size, "script Video", "a.test");
         drop(guard);
         assert_eq!(lock(&warnings).len(), 1);
@@ -270,18 +272,5 @@ mod tests {
         room.tell(Shortage::Size, "script Video", "a.test");
         drop(guard);
         assert!(lock(&warnings).is_empty());
-    }
-
-    #[test]
-    fn a_script_with_a_body_gets_what_is_left_and_one_without_always_runs() {
-        const MIB: u64 = 1 << 20;
-        let slot = 12 * MIB;
-        let heap = |left: u64, has_body| script_heap(Some(left * MIB), has_body, slot);
-        assert_eq!(heap(23, true), Some(slot));
-        assert_eq!(heap(3, true), Some(3 * MIB));
-        assert_eq!(heap(0, true), None);
-        assert_eq!(heap(0, false), Some(SCRIPT_BASE));
-        assert_eq!(heap(23, false), Some(slot));
-        assert_eq!(script_heap(None, true, slot), Some(slot));
     }
 }

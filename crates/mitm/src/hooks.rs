@@ -33,8 +33,8 @@ impl Hooks {
         let core = &engine.core;
         let script = core
             .config
-            .rules
-            .script_by_name(kind, name)
+            .scripts
+            .by_name(kind, name)
             .ok_or_else(|| ScriptError("no such script".to_string()))?;
         let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
         fill(&mut invocation);

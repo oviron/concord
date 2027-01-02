@@ -5,8 +5,6 @@ pub use concord_config::Platform;
 pub use concord_mitm::{HostCeilings, HttpCeilings, Limits as MitmLimits};
 pub use concord_tun::TcpBufferCeilings;
 
-use crate::oom::{DEFAULT_SAFETY_MARGIN, Thresholds};
-
 /// What the embedding host's platform lets the core do, and what it does for the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostProfile {
@@ -44,6 +42,8 @@ pub struct ResourceProfile {
     pub mitm: Option<HostCeilings>,
     /// Set where the system kills the process at a memory limit.
     pub memory: Option<MemoryBudget>,
+    /// What was compiled from the profile leaves memory when nothing uses it.
+    pub reclaims_memory: bool,
 }
 
 /// What the memory watchdog runs under from the start. The host's `core.options` take precedence
@@ -51,11 +51,16 @@ pub struct ResourceProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryBudget {
     pub limit: NonZeroU64,
-    /// The watchdog triggers this far below `limit`.
+    /// The watchdog closes every connection this far below `limit`. Twice as far below it idle
+    /// decrypted connections close early and new ones wait.
     pub safety_margin: NonZeroU64,
+    /// Caches are let go this far below `limit`.
+    pub tight_margin: NonZeroU64,
 }
 
 const IOS_MEMORY_LIMIT: NonZeroU64 = NonZeroU64::new(50 * 1024 * 1024).unwrap();
+const IOS_SAFETY_MARGIN: NonZeroU64 = NonZeroU64::new(4 * 1024 * 1024).unwrap();
+const IOS_TIGHT_MARGIN: NonZeroU64 = NonZeroU64::new(14 * 1024 * 1024).unwrap();
 const IOS_TCP_FLOWS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_UDP_FLOWS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const IOS_TCP_RECEIVE_BUFFER: NonZeroU32 = NonZeroU32::new(256 << 10).unwrap();
@@ -68,14 +73,12 @@ const IOS_CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_STREAM_WINDOW: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const IOS_CONNECTION_WINDOW: NonZeroU32 = NonZeroU32::new(4 << 20).unwrap();
 const IOS_MITM_BODY: i64 = 1 << 20;
-const IOS_MITM_BODIES: i64 = 2 * IOS_MITM_BODY;
 const IOS_MITM_CERTIFICATES: usize = 128;
 const IOS_MITM_SESSIONS: usize = 256;
 const IOS_MITM_SCRIPTS: usize = 1;
-const IOS_MITM_SCRIPT_HEAP: u64 = 12 * IOS_MITM_BODY as u64;
 const IOS_MITM_CAPTURE_ENTRIES: usize = 500;
 const IOS_MITM_CAPTURE_BYTES: i64 = 2 << 20;
-const IOS_MITM_STORE: usize = 1 << 20;
+const IOS_MITM_STORE: usize = 4 << 20;
 const IOS_MITM_STREAM_WINDOW: u32 = 512 << 10;
 const IOS_MITM_CONNECTION_WINDOW: u32 = 1 << 20;
 const IOS_MITM_HTTP1_BUFFER: usize = 64 << 10;
@@ -126,12 +129,6 @@ impl ResourceProfile {
             tcp_buffers: self.tcp_buffers,
             pool_chunks: self.pool_chunks,
         }
-    }
-}
-
-impl MemoryBudget {
-    pub(crate) fn thresholds(self) -> Thresholds {
-        Thresholds::below(self.limit.get(), self.safety_margin.get())
     }
 }
 
@@ -193,8 +190,10 @@ impl HostProfile {
                 mitm: ios_mitm(),
                 memory: Some(MemoryBudget {
                     limit: IOS_MEMORY_LIMIT,
-                    safety_margin: const { NonZeroU64::new(DEFAULT_SAFETY_MARGIN).unwrap() },
+                    safety_margin: IOS_SAFETY_MARGIN,
+                    tight_margin: IOS_TIGHT_MARGIN,
                 }),
+                reclaims_memory: true,
                 ..ResourceProfile::default()
             },
         }
@@ -215,14 +214,15 @@ fn ios_mitm() -> Option<HostCeilings> {
     Some(HostCeilings {
         limits: MitmLimits {
             max_body_size: IOS_MITM_BODY,
-            body_buffer: IOS_MITM_BODIES,
+            // The memory left decides before these three do.
+            unsized_body: i64::MAX,
+            body_buffer: i64::MAX,
+            script_memory: IOS_MEMORY_LIMIT.get(),
             certificate_cache: IOS_MITM_CERTIFICATES,
             max_sessions: IOS_MITM_SESSIONS,
             script_concurrency: IOS_MITM_SCRIPTS,
-            script_memory: IOS_MITM_SCRIPT_HEAP,
             capture_entries: IOS_MITM_CAPTURE_ENTRIES,
             capture_bytes: IOS_MITM_CAPTURE_BYTES,
-            script_body: IOS_MITM_BODY,
         },
         store: IOS_MITM_STORE,
         module: concord_config::mitm::module::ModuleLimit::of(Platform::Ios),
@@ -281,16 +281,18 @@ mod tests {
             })
         );
         assert!(resources.memory.is_some());
+        assert!(resources.reclaims_memory);
         assert_eq!(resources.mitm, ios_mitm());
-        assert!(resources.mitm.is_some());
+        let mitm = resources.mitm.unwrap();
+        assert_eq!((mitm.limits.max_body_size, mitm.store), (1 << 20, 4 << 20));
         let lines = |of: &ResourceProfile| {
-            let lines = of.memory.map(MemoryBudget::thresholds)?;
+            let lines = crate::oom::HostBudget::new(of.memory?).lines();
             Some((lines.armed, lines.trigger))
         };
-        assert_eq!(lines(resources), Some((40 << 20, 45 << 20)));
+        assert_eq!(lines(resources), Some((36 << 20, 46 << 20)));
         let mut smaller = resources.clone();
         smaller.memory.as_mut().unwrap().limit = NonZeroU64::new(30 << 20).unwrap();
-        assert_eq!(lines(&smaller), Some((20 << 20, 25 << 20)));
+        assert_eq!(lines(&smaller), Some((16 << 20, 26 << 20)));
         let leaves = ResourceProfile {
             tcp_flows: None,
             udp_flows: None,
@@ -302,6 +304,7 @@ mod tests {
             h2_windows: None,
             mitm: None,
             memory: None,
+            reclaims_memory: false,
             ..resources.clone()
         };
         assert_eq!(leaves, ResourceProfile::default());

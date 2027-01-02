@@ -554,7 +554,7 @@ impl Book {
             }
             if answered {
                 let state = side.node_mut(node, now);
-                actions.refresh |= state.penalized();
+                actions.refresh |= state.penalized(now, settings.half_life);
                 state.probe_success(now, settings.half_life);
                 if state.level.as_mut().is_some_and(|level| level.expire(now)) {
                     side.cached = None;
@@ -638,7 +638,7 @@ impl Book {
         let Some(node) = side.nodes.get_mut(flow.node).filter(|_| !gone) else {
             return Actions::default();
         };
-        let mut refresh = node.penalized();
+        let mut refresh = node.penalized(now, settings.half_life);
         node.success(now, settings.half_life, true);
         if let Some(entry) = entry
             && judged == Some(false)

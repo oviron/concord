@@ -2,13 +2,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf,
-    PacketSession, Stream, UdpIp,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Stream, UdpIp,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep_until};
@@ -40,6 +40,7 @@ impl Outbound for Reject {
             delay: self
                 .drop
                 .then(|| Box::pin(sleep_until(Instant::now() + DROP_TIME))),
+            client_left: false,
         }))
     }
 
@@ -56,9 +57,20 @@ impl Outbound for Reject {
     }
 }
 
-/// Reads end at once, and for `REJECT-DROP` only after `DROP_TIME`, so the client sees a hang.
+/// Ends at once, and for `REJECT-DROP` only after `DROP_TIME`, so the client sees a hang. Until
+/// then writes are discarded, not left pending: a relay that waits to write stops reading the
+/// client and would not see it leave.
 struct Closed {
     delay: Option<Pin<Box<Sleep>>>,
+    client_left: bool,
+}
+
+impl Closed {
+    fn holds(&self) -> bool {
+        self.delay
+            .as_ref()
+            .is_some_and(|delay| delay.deadline() > Instant::now())
+    }
 }
 
 impl AsyncRead for Closed {
@@ -67,9 +79,13 @@ impl AsyncRead for Closed {
         cx: &mut Context<'_>,
         _buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut().delay.as_mut() {
-            Some(delay) => delay.as_mut().poll(cx).map(|()| Ok(())),
-            None => Poll::Ready(Ok(())),
+        let this = self.get_mut();
+        match &mut this.delay {
+            Some(delay) if !this.client_left => {
+                ready!(delay.as_mut().poll(cx));
+                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+            }
+            _ => Poll::Ready(Ok(())),
         }
     }
 }
@@ -78,9 +94,13 @@ impl AsyncWrite for Closed {
     fn poll_write(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-        _data: &[u8],
+        data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+        Poll::Ready(if self.holds() {
+            Ok(data.len())
+        } else {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -88,17 +108,20 @@ impl AsyncWrite for Closed {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.holds()
+            && let Some(delay) = &mut this.delay
+        {
+            this.client_left = true;
+            // Wakes a reader on another task.
+            delay.as_mut().reset(Instant::now());
+        }
         Poll::Ready(Ok(()))
     }
 }
 
 impl Stream for Closed {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
-
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        (Box::new(*self), Box::new(Closed { delay: None }))
-    }
+    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
 }
 
 struct Blackhole;
@@ -122,10 +145,51 @@ impl PacketSession for Blackhole {
 #[cfg(test)]
 mod tests {
     use concord_common::{Initiator, send_packet};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use concord_net::{Meter, RelayOutcome, relay};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::testing::test_env;
+
+    const SOON: Duration = Duration::from_secs(1);
+
+    struct Unmetered;
+
+    impl Meter for Unmetered {
+        fn on_upload(&self, _bytes: u64) {}
+        fn on_download(&self, _bytes: u64) {}
+    }
+
+    async fn dropped() -> BoxStream {
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
+        let dst = Address::new("a.test", 80);
+        drop.connect(&cx, &dst).await.unwrap()
+    }
+
+    async fn relayed_client() -> (DuplexStream, JoinHandle<RelayOutcome>) {
+        let (mut client, near) = duplex(64);
+        let remote = dropped().await;
+        let relaying = tokio::spawn(async move {
+            relay(
+                Box::new(near),
+                remote,
+                &Unmetered,
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        // Longer than the pipe holds, so that it returns only once the relay has read some.
+        timeout(SOON, client.write_all(&[b'x'; 100]))
+            .await
+            .expect("the relay stopped reading")
+            .unwrap();
+        (client, relaying)
+    }
 
     #[tokio::test]
     async fn reject_reads_eof_and_refuses_writes() {
@@ -159,17 +223,51 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reject_drop_hangs_before_it_ends() {
-        let env = test_env();
-        let cx = DialCx::new(&env, Initiator::Other, None);
-        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
-        let mut stream = drop
-            .connect(&cx, &Address::new("a.test", 80))
-            .await
-            .unwrap();
+        let mut stream = dropped().await;
         let mut buf = [0u8; 1];
-        let early = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut buf)).await;
+        let early = timeout(DROP_TIME - SOON, stream.read(&mut buf)).await;
         assert!(early.is_err());
-        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+        let end = timeout(2 * SOON, stream.read(&mut buf)).await;
+        assert!(end.expect("held past its time").is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_drop_holds_a_client_that_speaks_first_until_its_time_is_up() {
+        let (mut client, relaying) = relayed_client().await;
+        let mut buf = [0u8; 1];
+        let early = timeout(DROP_TIME - 2 * SOON, client.read(&mut buf)).await;
+        assert!(early.is_err(), "cut off early: {early:?}");
+        let end = timeout(3 * SOON, relaying).await;
+        end.expect("held past its time").unwrap();
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_drop_lets_go_of_a_client_that_leaves_after_it_spoke() {
+        let (client, relaying) = relayed_client().await;
+        drop(client);
+        let end = timeout(SOON, relaying).await;
+        end.expect("held after the client left").unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_drop_halves_end_together() {
+        let (mut read, mut write) = dropped().await.into_split();
+        write.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        let early = timeout(DROP_TIME - SOON, read.read(&mut buf)).await;
+        assert!(early.is_err());
+        write.write_all(b"x").await.unwrap();
+        let end = timeout(2 * SOON, read.read(&mut buf)).await;
+        assert!(end.expect("held past its time").is_err());
+        assert!(write.write_all(b"x").await.is_err());
+
+        let (mut read, mut write) = dropped().await.into_split();
+        let reading = tokio::spawn(async move { read.read(&mut [0u8; 1]).await });
+        tokio::task::yield_now().await;
+        write.shutdown().await.unwrap();
+        let end = timeout(SOON, reading).await;
+        assert_eq!(end.expect("the reader was not woken").unwrap().unwrap(), 0);
     }
 
     #[tokio::test]

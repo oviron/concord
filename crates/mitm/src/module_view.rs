@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 
 use concord_common::budget::BudgetExceeded;
 use concord_config::mitm::module::{
-    ArgumentDef, IgnoreReason, ModuleFormat, ModuleInput, ModuleMeta, ModuleOff, ModuleRule,
-    NetworkDef, ResourceDef, RuleSetDef, lines, read_module,
+    ArgumentDef, ModuleFormat, ModuleInput, ModuleMeta, ModuleOff, ModuleRule, NetworkDef,
+    ResourceDef, RuleSetDef, lines, read_module,
 };
 use concord_config::mitm::modules::name_stored_files;
+use concord_proto::types::MitmModuleIgnored;
 
 use crate::config::{Issue, LineEntry, ParseEnv, check_def};
 
@@ -28,21 +29,13 @@ pub struct ModuleView {
     pub rules: Vec<RuleView>,
     pub rule_sets: Vec<RuleSetDef>,
     pub network: NetworkDef,
-    pub ignored: Vec<IgnoredView>,
+    pub ignored: Vec<MitmModuleIgnored>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleView {
     pub line: u32,
     pub rule: ModuleRule,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct IgnoredView {
-    pub line: u32,
-    pub text: String,
-    pub reason: IgnoreReason,
-    pub detail: Option<String>,
 }
 
 const FORCE_HTTP: &str = "force-http-hostname";
@@ -96,7 +89,7 @@ pub(crate) fn view_module(
         ignored: def
             .ignored
             .into_iter()
-            .map(|ignored| IgnoredView {
+            .map(|ignored| MitmModuleIgnored {
                 text: line_text(ignored.line),
                 line: ignored.line,
                 reason: ignored.reason,

@@ -329,7 +329,7 @@ impl concord_platform::Platform for Pressured {
 pub struct NoDialerImpl;
 
 impl UpstreamTunnel for NoDialerImpl {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn UpstreamDialer> {
         self
     }
 }
@@ -366,7 +366,7 @@ pub struct NodeDialer {
 }
 
 impl UpstreamTunnel for NodeDialer {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn UpstreamDialer> {
         self
     }
 }
@@ -444,7 +444,7 @@ impl HostResolver for NoNames {
 }
 
 impl UpstreamTunnel for UdpDialer {
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn UpstreamDialer> {
         self
     }
 }

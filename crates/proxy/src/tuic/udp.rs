@@ -509,7 +509,7 @@ mod tests {
     async fn a_datagram_is_lent_from_where_it_arrived() {
         let (client, _server, client_ep, _server_ep) = test_quic_pair(|_| {}).await;
         let quic = concord_quic::QuicConn::new(client, client_ep, crate::testing::test_tasks());
-        let sessions = concord_quic::Sessions::<Address>::default();
+        let sessions = concord_quic::Sessions::default();
         let (id, inbox) = sessions.register(|_| Some(1)).unwrap();
         let (queue, _jobs) = mpsc::channel(1);
         let packets = TuicPackets {
@@ -525,7 +525,7 @@ mod tests {
             addr: Some(Address::new("1.1.1.1", 53)),
             data: Bytes::from_static(b"reply"),
         };
-        sessions.deliver(id, part, Some);
+        sessions.deliver(id, part);
         let (data, from) = crate::testing::recv_in_place(&packets).await;
         assert_eq!(data, b"reply");
         assert_eq!(from, Address::new("1.1.1.1", 53));

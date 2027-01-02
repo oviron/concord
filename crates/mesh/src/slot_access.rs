@@ -311,6 +311,7 @@ impl TailnetSlot {
     pub(crate) fn status(&self) -> (MeshStatus, Option<u64>) {
         let view = self.view();
         let mut status = view.mesh_status();
+        status.https.state = self.lock_state().inbound.https.state();
         let mut sample = None;
         if status.state == concord_common::mesh::MeshState::Running && !status.peers.is_empty() {
             let cached = self.0.traffic.load();

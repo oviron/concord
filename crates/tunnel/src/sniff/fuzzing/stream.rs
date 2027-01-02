@@ -94,6 +94,7 @@ fn dispatch(bytes: &[u8], cuts: &[usize]) -> Option<Host> {
     let mut dst_ip = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     let mut dns_mode: Option<DnsMode> = None;
     let mut sniff_host = None;
+    let mut module_name = Default::default();
     let mut target = SniffTarget {
         host: &mut host,
         dst_ip: &mut dst_ip,
@@ -101,6 +102,7 @@ fn dispatch(bytes: &[u8], cuts: &[usize]) -> Option<Host> {
         dst_port: 443,
         dns_mode: &mut dns_mode,
         sniff_host: &mut sniff_host,
+        module_name: &mut module_name,
     };
     let Ok(runtime) = runtime() else {
         return None;

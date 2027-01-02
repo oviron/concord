@@ -59,9 +59,9 @@ pub fn adapters() -> Vec<Adapter> {
     adapters
 }
 
-pub fn subnets<'a>(adapters: impl IntoIterator<Item = &'a Adapter>) -> Vec<Subnet> {
+pub fn subnets(adapters: &[Adapter]) -> Vec<Subnet> {
     adapters
-        .into_iter()
+        .iter()
         .filter(|adapter| adapter.up)
         .flat_map(|adapter| {
             adapter
@@ -73,6 +73,7 @@ pub fn subnets<'a>(adapters: impl IntoIterator<Item = &'a Adapter>) -> Vec<Subne
                     name: adapter.info.name.to_string(),
                     addr: *addr,
                     prefix: *prefix,
+                    lan: adapter.lan,
                 })
         })
         .collect()

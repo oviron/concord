@@ -16,7 +16,6 @@ const MAX_AGE: Duration = Duration::from_secs(20);
 /// them live dumps the kernel's interface, address and route tables on every connection.
 pub struct Tables {
     subnets: Vec<Subnet>,
-    lan: Vec<(IpAddr, u8)>,
     interfaces: Vec<InterfaceInfo>,
     local: Vec<IpAddr>,
     default: Option<InterfaceInfo>,
@@ -27,7 +26,6 @@ impl Tables {
     #[cfg(unix)]
     pub fn read(excluded: Vec<String>) -> Self {
         let mut subnets = Vec::new();
-        let mut lan = Vec::new();
         let mut local = Vec::new();
         let mut named: Vec<(String, Vec<IpAddr>)> = Vec::new();
         super::ifaces::walk(|name, flags, addr, prefix| {
@@ -37,10 +35,8 @@ impl Tables {
                     name: name.to_string(),
                     addr,
                     prefix,
+                    lan: on_lan(flags),
                 });
-            }
-            if on_lan(flags) {
-                lan.push((addr, prefix));
             }
             local.push(addr);
             match named.iter_mut().find(|(known, _)| *known == name) {
@@ -60,7 +56,6 @@ impl Tables {
             .collect();
         Self {
             subnets,
-            lan,
             interfaces,
             local,
             default: super::default_interface(&excluded),
@@ -78,10 +73,6 @@ impl Tables {
         adapters.retain(|adapter| !adapter.loopback);
         Self {
             subnets: super::win::subnets(&adapters),
-            lan: super::win::subnets(adapters.iter().filter(|adapter| adapter.lan))
-                .into_iter()
-                .map(|subnet| (subnet.addr, subnet.prefix))
-                .collect(),
             local,
             default: super::win::default_among(&adapters, &excluded),
             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
@@ -114,7 +105,11 @@ impl Tables {
     }
 
     pub fn lan_prefixes(&self) -> Vec<(IpAddr, u8)> {
-        self.lan.clone()
+        self.subnets
+            .iter()
+            .filter(|subnet| subnet.lan)
+            .map(|subnet| (subnet.addr, subnet.prefix))
+            .collect()
     }
 
     pub fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
@@ -128,7 +123,7 @@ impl Tables {
 
 /// Wi-Fi, Ethernet and the device's hotspot broadcast; a tunnel or a plain cellular link does not.
 #[cfg(unix)]
-fn on_lan(flags: u32) -> bool {
+pub(super) fn on_lan(flags: u32) -> bool {
     let lan = (libc::IFF_UP | libc::IFF_BROADCAST) as u32;
     flags & lan == lan
 }
@@ -200,8 +195,8 @@ mod tests {
                 name: "eth0".into(),
                 addr: "192.168.1.5".parse().unwrap(),
                 prefix: 24,
+                lan: true,
             }],
-            lan: Vec::new(),
             interfaces: vec![info("eth0", 2, "192.168.1.5"), info("wlan0", 3, "10.0.0.7")],
             local: vec!["192.168.1.5".parse().unwrap(), "10.0.0.7".parse().unwrap()],
             default: Some(info("wlan0", 3, "10.0.0.7")),

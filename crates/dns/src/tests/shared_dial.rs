@@ -251,7 +251,7 @@ impl CountingDialer {
 }
 
 impl crate::UpstreamTunnel for CountingDialer {
-    fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+    fn begin(self: Arc<Self>, _: concord_common::FlowProtocol) -> Arc<dyn crate::UpstreamDialer> {
         self
     }
 }

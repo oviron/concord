@@ -4,7 +4,7 @@ use concord_engine::ProfileSource;
 const BROKEN: &str = "rules:\n  - NOT-A-RULE,x,DIRECT\n";
 
 /// A TCP echo that counts the connections it accepts.
-async fn counted_echo() -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) async fn counted_echo() -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));

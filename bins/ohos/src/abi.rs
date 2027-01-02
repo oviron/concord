@@ -24,7 +24,7 @@ impl Core {
             workers: None,
         };
         let (embedded, platform) =
-            concord_embed::Core::new(options, None, OhosPlatform::new, |_, _| {})?;
+            concord_embed::Core::new(options, None, None, OhosPlatform::new, |_, _| {})?;
         Ok(Core { embedded, platform })
     }
 }

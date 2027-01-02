@@ -7,8 +7,8 @@ use std::task::Poll;
 
 use bytes::{Bytes, BytesMut};
 use concord_common::{
-    Address, BoxRead, BoxWrite, Datagram, DialCx, PacketBuf, PacketSession, RecvBatch, SockOpts,
-    recv_packet, send_packet,
+    Address, BoxRead, BoxWrite, Datagram, DialCx, PacketSession, RecvBatch, SockOpts, recv_packet,
+    send_slice,
 };
 use concord_platform::{UDP_BATCH, UdpBatch, is_unconnected_icmp_report};
 use gotatun::packet::Packet;
@@ -133,9 +133,7 @@ impl Link {
             }
             Link::Session { session, peer } => {
                 for packet in packets {
-                    let mut out = PacketBuf::with_headroom(session.headroom());
-                    out.extend_from_slice(unframed(packet));
-                    send_packet(&**session, &mut out, peer).await?;
+                    send_slice(&**session, unframed(packet), peer).await?;
                 }
                 Ok(())
             }

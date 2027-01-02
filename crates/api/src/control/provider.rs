@@ -167,7 +167,9 @@ impl Control {
     }
 
     pub(super) async fn geo_update(&self, params: GeoUpdateParams) -> Result<Empty, ApiError> {
-        self.engine.geo_update(&params.kind).map_err(core_error)?;
+        let GeoUpdateParams { kind, url } = params;
+        let started = self.engine.geo_update(&kind, url).await;
+        started.map_err(core_error)?;
         Ok(Empty {})
     }
 

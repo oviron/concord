@@ -7,6 +7,7 @@ use concord_common::layered::{HeadRead, ReadLayer};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::wire::{RESPONSE_LEN, parse_response_head};
+use crate::reply_head::poll_some;
 
 enum Phase {
     Head {
@@ -54,16 +55,8 @@ fn fill<S: AsyncRead + Unpin + ?Sized>(
     filled: &mut usize,
 ) -> Poll<io::Result<()>> {
     while *filled < buf.len() {
-        let Some(rest) = buf.get_mut(*filled..) else {
-            break;
-        };
-        let mut read = ReadBuf::new(rest);
-        ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
-        let got = read.filled().len();
-        if got == 0 {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        *filled += got;
+        let rest = buf.get_mut(*filled..).unwrap_or_default();
+        *filled += ready!(poll_some(inner, cx, rest))?;
     }
     Poll::Ready(Ok(()))
 }

@@ -9,6 +9,8 @@ use crate::mitm::module::{
 };
 use crate::mitm::{BodyActionDef, HeaderEditDef, MapLocalBody, ScriptKind, UrlAction};
 
+mod mock_files;
+
 fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let values: BTreeMap<String, String> = values
         .iter()
@@ -344,6 +346,29 @@ fn mock_request_body_answers_with_its_data() {
 }
 
 #[test]
+fn a_plugin_s_unmarked_direct_node_and_fallback_servers_follow_the_profile_s() {
+    let def = read(
+        "[General]\ndirect-dns-server = 1.1.1.1\nproxy-dns-server = h3://dns.test/q\nfallback-dns-server = 8.8.8.8\n\n[Rewrite]\n^https://a\\.test/ad reject\n",
+        &[],
+    );
+    let appended = |server: &str| {
+        Some(ListEdit {
+            after: vec![server.to_string()],
+            ..ListEdit::default()
+        })
+    };
+    let network = &def.network;
+    assert_eq!(network.direct_nameserver, appended("1.1.1.1"));
+    assert_eq!(
+        network.proxy_server_nameserver,
+        appended("https://dns.test/q#h3=true")
+    );
+    assert_eq!(network.fallback, appended("8.8.8.8"));
+    assert_eq!(network.nameserver, None);
+    assert_eq!(network.lines, [2, 3, 4]);
+}
+
+#[test]
 fn a_plugin_adds_its_dns_servers_routes_and_real_ip_domains() {
     let def = read(
         "[General]\ndns-server = 119.29.29.29\ndoh-server = https://doh.pub/dns-query\nbypass-tun = 10.0.0.0/8\ninclude-tun = 172.16.0.0/12\nreal-ip = *.lan\n\n[Rewrite]\n^https://a\\.test/ad reject\n",
@@ -620,4 +645,81 @@ response if ${url} ~= /api/ then response.body.mock("json", "e30=", 200, true)
         assert_eq!(mock.body, MapLocalBody::Base64(b"{}".to_vec()));
         assert_eq!(mock.data, "e30=");
     }
+}
+
+#[test]
+fn a_rewrite_takes_json_objects_as_values() {
+    let def = read(
+        r#"[Rewrite]
+response if ${url} ~= /a/ then response.json.replace("data", {}) | response.header.set("X-M", "1")
+request if ${url} ~= /a/ then request.json.add("data.apps[0]", { "b": {"c": [1, {}]}, "a": "}) \" ${x}" })
+response if ${url} ~= /a/ then response.json.add(["a", "b", "c"], [{"x": -1}, true, {}])
+"#,
+        &[],
+    );
+    assert_eq!(ignored(&def), []);
+    let filters: Vec<_> = def
+        .lists
+        .body_rewrite
+        .iter()
+        .map(|line| {
+            let body = line.def.as_ref().unwrap();
+            (body.response, body.action.clone())
+        })
+        .collect();
+    assert_eq!(
+        filters,
+        [
+            (
+                true,
+                BodyActionDef::Jq("if .data != null then .data = {} else . end".into())
+            ),
+            (
+                false,
+                BodyActionDef::Jq(r#".data.apps[0] = {"b":{"c":[1,{}]},"a":"}) \" ${x}"}"#.into())
+            ),
+            (
+                true,
+                BodyActionDef::Jq(r#".a = {"x":-1} | .b = true | .c = {}"#.into())
+            ),
+        ]
+    );
+    assert_eq!(def.lists.header_rewrite.len(), 2);
+}
+
+#[test]
+fn a_json_object_that_does_not_read_leaves_out_its_line_alone() {
+    let def = read(
+        r#"[Rewrite]
+response if ${url} ~= /a/ then response.json.replace("data", {"a": {"b": 1})
+response if ${url} ~= /a/ then response.json.replace("data", {a: 1})
+response if ${url} ~= /a/ then response.header.set("X-M", {})
+response if ${url} ~= /a/ then script("https://cdn.test/s.js", {})
+response if ${url} ~= /a/ then response.json.delete("ads")
+"#,
+        &[],
+    );
+    assert_eq!(
+        ignored(&def),
+        [2, 3, 4, 5].map(|line| (line, IgnoreReason::Unreadable))
+    );
+    let details: Vec<_> = def
+        .ignored
+        .iter()
+        .map(|line| line.detail.as_deref().unwrap())
+        .collect();
+    assert!(
+        details[..2]
+            .iter()
+            .all(|detail| detail.starts_with("invalid JSON object: ")),
+        "{details:?}"
+    );
+    assert_eq!(
+        details[2..],
+        [
+            "expected a string",
+            "a script argument is a string or an object of ${name}s"
+        ]
+    );
+    assert_eq!(def.lists.body_rewrite.len(), 1);
 }

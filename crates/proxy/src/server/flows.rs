@@ -192,7 +192,7 @@ mod tests {
     use concord_common::sync::lock;
     use concord_common::{FlowHandler, InboundKind, UdpFlow, UdpPayload, UdpReply};
     use concord_config::listener::MuxServer;
-    use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
+    use concord_transport::{MuxDialFn, MuxProtocol, MuxStreamKind, SingMuxClient, SingMuxOptions};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
@@ -301,7 +301,7 @@ mod tests {
         });
         let smux = smux_client(dial);
         let mut smux_udp = smux
-            .connect_udp(&target, &Default::default())
+            .request(MuxStreamKind::Udp, &target, &Default::default())
             .await
             .unwrap();
         smux_udp.write_all(&[0, 1, b'x']).await.unwrap();

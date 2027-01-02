@@ -37,6 +37,11 @@ pub(crate) struct Quoted {
     pub seq: u32,
 }
 
+/// The ends of the connection, its own first, that an ICMP error about a TCP segment names.
+pub fn quoted_connection(view: &IpView<'_>) -> Option<(SocketAddr, SocketAddr)> {
+    parse_error(view).map(|(_, quoted)| (quoted.local, quoted.remote))
+}
+
 pub(crate) fn parse_error(view: &IpView<'_>) -> Option<(IcmpError, Quoted)> {
     let icmp = view.l4;
     let (kind, code) = (*icmp.first()?, *icmp.get(1)?);

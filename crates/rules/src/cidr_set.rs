@@ -9,11 +9,11 @@ use crate::error::FormatError;
 pub fn write_bin(set: &IpCidrSet, out: &mut Vec<u8>) {
     out.push(1);
     out.extend_from_slice(&(set.range_count() as i64).to_be_bytes());
-    for &(from, to) in set.v4_ranges() {
+    for &[from, to] in set.ranges().v4 {
         out.extend_from_slice(&Ipv4Addr::from(from).to_ipv6_mapped().octets());
         out.extend_from_slice(&Ipv4Addr::from(to).to_ipv6_mapped().octets());
     }
-    for &(from, to) in set.v6_ranges() {
+    for &[from, to] in set.ranges().v6 {
         out.extend_from_slice(&from.to_be_bytes());
         out.extend_from_slice(&to.to_be_bytes());
     }
@@ -35,8 +35,8 @@ pub fn read_bin(buf: &[u8]) -> Result<(IpCidrSet, usize), FormatError> {
         let from = Ipv6Addr::from(cur.array16()?);
         let to = Ipv6Addr::from(cur.array16()?);
         match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
-            (Some(from), Some(to)) if from <= to => v4.push((u32::from(from), u32::from(to))),
-            (None, None) if from <= to => v6.push((u128::from(from), u128::from(to))),
+            (Some(from), Some(to)) if from <= to => v4.push([u32::from(from), u32::from(to)]),
+            (None, None) if from <= to => v6.push([u128::from(from), u128::from(to)]),
             _ => return Err(FormatError::new("invalid ip range")),
         }
     }

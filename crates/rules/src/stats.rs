@@ -76,7 +76,7 @@ fn is_barrier_op(prog: &Prog, op: &Op, pass_target: Option<u32>) -> bool {
                 || matches!(prog.nodes.get(node as usize), Some(Node::SubRule { .. }))
         }
         Op::Host { idx, .. } => pass_target.is_some() && prog.table.target(idx) == pass_target,
-        Op::Domain(_) | Op::Ip(_) | Op::Url(_) => false,
+        Op::Domain(_) | Op::Ip(_) | Op::Url(_) | Op::ModulesEnd(_) => false,
     }
 }
 
@@ -86,6 +86,7 @@ pub(crate) fn op_bounds(prog: &Prog, op: &Op) -> Option<(u32, u32)> {
         Op::Domain(id) => prog.domain_runs.get(id as usize).map(|r| (r.start, r.end)),
         Op::Ip(id) => prog.ip_runs.get(id as usize).map(|r| (r.start, r.end)),
         Op::Url(id) => prog.url_runs.get(id as usize).map(|r| (r.start, r.end)),
+        Op::ModulesEnd(idx) => Some((idx, idx)),
     }
 }
 
@@ -670,6 +671,7 @@ mod tests {
                     });
                     state.process_looked_up = true;
                 }
+                Step::NeedProtocol => state.protocol_looked_up = true,
                 Step::NeedScript { id, name } => {
                     state.scripts.push((id, flow.scripts.contains(&name)));
                 }

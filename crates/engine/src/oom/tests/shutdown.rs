@@ -46,7 +46,6 @@ async fn a_host_signal_is_refused_from_the_moment_a_shutdown_claims_the_lifetime
         concord_common::pressure::memory_pressure(),
         MemoryPressure::None
     );
-    assert_eq!(fx.engine.mitm().pressure(), 0);
 
     drop(held);
     tokio::time::timeout(PATIENCE, shutdown).await.unwrap();
@@ -79,7 +78,6 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_next_lifetimes_pressure() 
         concord_common::pressure::memory_pressure(),
         MemoryPressure::Critical
     );
-    assert_eq!(fx.engine.mitm().pressure(), 2);
     fx.engine.shutdown().await;
 }
 

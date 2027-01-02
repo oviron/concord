@@ -9,9 +9,9 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::IgnoreReason;
 use super::resource::is_url;
 use super::source::split_commas;
+use super::{IgnoreReason, InlineRule, ProviderKind};
 use crate::builtin::Reject;
 use crate::mitm::text::unquote;
 use crate::rule::{MAX_RULE_NESTING, REQUIRES_RESOLVE};
@@ -26,8 +26,8 @@ pub enum Policy {
 }
 
 /// A rule without its policy: what goes before it in a profile's `rules` line. HTTP rules
-/// (`URL-REGEX`, `USER-AGENT`) stay as written, inside a logical rule too; a `URL-REGEX`
-/// payload may hold commas.
+/// (`URL-REGEX`, `USER-AGENT`) keep their payload as written, in double quotes where it holds
+/// commas, inside a logical rule too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleRule {
     pub rule: String,
@@ -39,7 +39,7 @@ pub struct ModuleRule {
     pub requires_resolve: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum RuleSetSource {
     /// Downloaded every `interval` seconds, 0 for never; none given, the host's default.
@@ -53,13 +53,7 @@ pub enum RuleSetSource {
     File { file: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct InlineRule {
-    pub line: u32,
-    pub rule: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RuleSetDef {
     /// `mitm-` and a hash of where the set comes from, so one set shared by modules is one
     /// provider.
@@ -70,14 +64,6 @@ pub struct RuleSetDef {
     /// A Stash provider's own kind; none for Surge's and Loon's sets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderKind>,
-}
-
-/// A Stash rule provider's `behavior` and `format` in mihomo's words, which the profile's rule
-/// provider takes as they are.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ProviderKind {
-    pub behavior: String,
-    pub format: String,
 }
 
 /// Surge's internal rule sets as rules/ruleset.html lists them.
@@ -500,13 +486,11 @@ fn translate(kind: &str, payload: &str, depth: usize) -> Result<(String, bool), 
     match kind {
         "AND" | "OR" | "NOT" => return logical(kind, payload, depth + 1),
         "PROTOCOL" => {
-            let network = match payload.trim().to_ascii_uppercase().as_str() {
-                "TCP" => "TCP",
-                "UDP" => "UDP",
-                "QUIC" if depth > 0 => "UDP",
-                _ => return Err((IgnoreReason::RuleType, Some(format!("PROTOCOL,{payload}")))),
+            let rule = format!("PROTOCOL,{}", unquote(payload.trim()));
+            return match crate::rule::protocol(unquote(payload.trim())) {
+                Ok(_) => Ok((rule, false)),
+                Err(_) => Err((IgnoreReason::RuleType, Some(rule))),
             };
-            return Ok((format!("NETWORK,{network}"), false));
         }
         _ => {}
     }
@@ -536,6 +520,7 @@ fn translate(kind: &str, payload: &str, depth: usize) -> Result<(String, bool), 
             network @ ("TCP" | "UDP") => network.to_string(),
             _ => return Err(invalid()),
         },
+        "URL-REGEX" | "USER-AGENT" if value.contains(',') => format!("\"{value}\""),
         "URL-REGEX" | "USER-AGENT" if !value.is_empty() => value.to_string(),
         _ if value.is_empty() || value.contains(',') => return Err(invalid()),
         _ => value.to_string(),
@@ -690,7 +675,7 @@ mod tests {
         assert_eq!(
             rule(r#"AND,((URL-REGEX,"^https?://a\.test/x{1,2}"),(USER-AGENT,Foo*)),REJECT"#),
             (
-                r"AND,((URL-REGEX,^https?://a\.test/x{1,2}),(USER-AGENT,Foo*))".into(),
+                r#"AND,((URL-REGEX,"^https?://a\.test/x{1,2}"),(USER-AGENT,Foo*))"#.into(),
                 Policy::Builtin("REJECT"),
                 false
             )
@@ -698,10 +683,29 @@ mod tests {
         assert_eq!(
             rule("OR,((AND,((DOMAIN,a.test),(PROTOCOL,QUIC))),(SRC-IP,10.0.0.0/8)),proxy"),
             (
-                "OR,((AND,((DOMAIN,a.test),(NETWORK,UDP))),(SRC-IP-CIDR,10.0.0.0/8))".into(),
+                "OR,((AND,((DOMAIN,a.test),(PROTOCOL,QUIC))),(SRC-IP-CIDR,10.0.0.0/8))".into(),
                 Policy::Named("PROXY".into()),
                 false
             )
+        );
+    }
+
+    #[test]
+    fn protocol_keeps_every_value_alone_and_in_a_logical_rule() {
+        for value in [
+            "HTTP", "HTTPS", "TCP", "UDP", "QUIC", "STUN", "DOH", "DOH3", "DOQ", "DOT", "DNS",
+            "MTProto",
+        ] {
+            for line in [
+                format!("PROTOCOL,{value}"),
+                format!("AND,((DOMAIN,a.test),(PROTOCOL,{value}))"),
+            ] {
+                assert_eq!(rule(&format!("{line},REJECT")).0, line);
+            }
+        }
+        assert_eq!(
+            rule("AND,((DOMAIN,a.test),(DEST-PORT,443),(NOT,((PROTOCOL,HTTPS)))),REJECT").0,
+            "AND,((DOMAIN,a.test),(DST-PORT,443),(NOT,((PROTOCOL,HTTPS))))"
         );
     }
 
@@ -710,7 +714,7 @@ mod tests {
         for (line, reason) in [
             ("FINAL,DIRECT", IgnoreReason::FinalRule),
             ("SUBNET,SSID:home,DIRECT", IgnoreReason::DeviceRule),
-            ("PROTOCOL,QUIC,REJECT", IgnoreReason::RuleType),
+            ("PROTOCOL,GOPHER,REJECT", IgnoreReason::RuleType),
             ("DOMAIN,a.test,${policy}", IgnoreReason::Policy),
             ("IP-CIDR,300.0.0.1/8,DIRECT", IgnoreReason::Unreadable),
             (

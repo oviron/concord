@@ -10,13 +10,9 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
     if !options.auto_route && (!mac || options.route_address.is_empty()) {
         return plan;
     }
-    // sing-tun deletes its macOS routes only once all of them went in (`tun_darwin.go:558`,
-    // `:565-567`) and leaves its Windows ones to the adapter (`tun_windows.go:676-701`).
-    plan.route_undo = if mac {
-        RouteUndo::Installed
-    } else {
-        RouteUndo::WithDevice
-    };
+    // mihomo's sing-tun `v0.4.30` leaves its macOS routes to the device (`tun_darwin.go:186`),
+    // sing-tun its Windows ones to the adapter (`tun_windows.go:676-701`).
+    plan.route_undo = RouteUndo::WithDevice;
     let next = |addresses: &[Prefix]| {
         addresses
             .first()
@@ -115,25 +111,6 @@ mod manager {
         }
     }
 
-    /// sing-tun's delete names the prefix and gateway (`tun_darwin.go:597-622`) and so reaches
-    /// whatever holds the prefix unscoped; this one goes ahead only while that is still the
-    /// interface the route was added on. `Ok(false)` when the route is already gone.
-    #[cfg(target_os = "macos")]
-    pub(super) fn still_ours(listed: &[Route], route: &Route) -> io::Result<bool> {
-        let holder = listed.iter().find(|held| {
-            !held.if_scope()
-                && held.destination() == route.destination()
-                && held.prefix() == route.prefix()
-        });
-        match holder.and_then(Route::if_index) {
-            Some(index) if Some(index) == route.if_index() => Ok(true),
-            Some(index) => Err(io::Error::other(format!(
-                "interface {index} holds it now, so it is left in place"
-            ))),
-            None => Ok(false),
-        }
-    }
-
     pub(super) fn route_of(spec: &RouteSpec) -> Route {
         let mut route = Route::new(spec.dest.addr, spec.dest.prefix).with_if_index(spec.if_index);
         if let Some(gateway) = spec.gateway {
@@ -153,23 +130,11 @@ mod manager {
     impl RouteBackend for ManagerBackend {
         async fn apply(&mut self, op: Op, step: &Step) -> io::Result<()> {
             match step {
-                Step::Route(spec) => {
+                Step::Route(spec) if op == Op::Add => {
                     let route = route_of(spec);
-                    tokio::task::spawn_blocking(move || {
-                        let mut manager = RouteManager::new()?;
-                        match op {
-                            Op::Add => add(&mut manager, &route),
-                            #[cfg(target_os = "macos")]
-                            Op::Delete => match still_ours(&manager.list()?, &route)? {
-                                true => manager.delete(&route),
-                                false => Ok(()),
-                            },
-                            #[cfg(windows)]
-                            Op::Delete => manager.delete(&route),
-                        }
-                    })
-                    .await
-                    .map_err(io::Error::other)?
+                    tokio::task::spawn_blocking(move || add(&mut RouteManager::new()?, &route))
+                        .await
+                        .map_err(io::Error::other)?
                 }
                 #[cfg(windows)]
                 Step::StrictRoute(strict) => {
@@ -228,12 +193,12 @@ mod manager {
                         concord_platform::run_quiet("/usr/bin/dscacheutil", &["-flushcache"]).await;
                     Ok(())
                 }
-                // No plan of this platform holds these.
+                // No plan of this platform holds these, or deletes a route.
                 #[cfg(target_os = "macos")]
                 Step::StrictRoute(_) | Step::InterfaceBinding(_) => Ok(()),
                 #[cfg(windows)]
                 Step::Dns { .. } => Ok(()),
-                Step::Rule(_) | Step::RpFilter { .. } => Ok(()),
+                Step::Route(_) | Step::Rule(_) | Step::RpFilter { .. } => Ok(()),
             }
         }
     }
@@ -351,23 +316,6 @@ mod tests {
                 .iter()
                 .all(|step| !matches!(step, Step::StrictRoute(_)))
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_deletes_a_route_only_while_its_interface_holds_the_prefix() {
-        use route_manager::Route;
-        let at = |len, index, scoped| {
-            Route::new("1.0.0.0".parse().unwrap(), len)
-                .with_if_index(index)
-                .with_if_scope(scoped)
-        };
-        let ours = at(8, 14, false);
-        assert!(manager::still_ours(&[at(8, 4, true), at(8, 14, false)], &ours).unwrap());
-        let taken = manager::still_ours(&[at(8, 14, true), at(8, 4, false)], &ours);
-        assert!(taken.is_err(), "another interface took the prefix over");
-        let gone = manager::still_ours(&[at(8, 14, true), at(9, 14, false)], &ours);
-        assert!(!gone.unwrap(), "a route already gone is not a failure");
     }
 
     #[cfg(windows)]

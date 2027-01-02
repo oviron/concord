@@ -28,6 +28,8 @@ use super::stream::MieruStream;
 use super::underlay::{EVENT_QUEUE, Handle, Link, Out, Queues, Wire};
 use crate::testing::{LoopbackHop, test_env};
 
+mod oversized_tests;
+
 const USER: &str = "mieru-user";
 const PASSWORD: &str = "mieru-pass";
 const REPLY: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -190,12 +192,11 @@ fn client_on(
     id: u32,
 ) -> (Arc<PacketUnderlay>, mpsc::Sender<Out>, MieruStream) {
     let underlay = PacketUnderlay::start(
-        socket,
+        Carrier::Socket(socket),
         peer.addr(),
         &key(),
         USER,
         pattern,
-        1400,
         1,
         &crate::testing::test_tasks(),
     );
@@ -583,12 +584,11 @@ async fn datagrams_fit_the_mtu_and_parse_back() {
     let peer = Peer::new(&pattern).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let underlay = PacketUnderlay::start(
-        socket,
+        Carrier::Socket(socket),
         peer.addr(),
         &key(),
         USER,
         pattern.clone(),
-        1400,
         1,
         &crate::testing::test_tasks(),
     );
@@ -654,12 +654,11 @@ async fn low_entropy_datagrams_carry_whole_chunks() {
     let peer = Peer::new(&pattern).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let underlay = PacketUnderlay::start(
-        socket,
+        Carrier::Socket(socket),
         peer.addr(),
         &key(),
         USER,
         pattern.clone(),
-        1400,
         1,
         &crate::testing::test_tasks(),
     );
@@ -692,12 +691,11 @@ async fn nonces(every: bool) -> Vec<Vec<u8>> {
     let peer = Peer::new(&pattern).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let underlay = PacketUnderlay::start(
-        socket,
+        Carrier::Socket(socket),
         peer.addr(),
         &key(),
         USER,
         pattern,
-        1400,
         1,
         &crate::testing::test_tasks(),
     );
@@ -756,7 +754,6 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
         &key(),
         USER,
         pattern,
-        1400,
         1,
         &crate::testing::test_tasks(),
     );
@@ -801,7 +798,6 @@ async fn an_underlay_nothing_uses_gives_up_its_carrier() {
         &key(),
         USER,
         pattern,
-        1400,
         1,
         &crate::testing::test_tasks(),
     );

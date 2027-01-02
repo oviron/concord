@@ -7,7 +7,7 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
     assert!(!cfg.enabled);
     let mut probed = false;
     assert_eq!(
-        ActivePolicy::select(cfg, || {
+        ActivePolicy::select(cfg, None, || {
             probed = true;
             true
         }),
@@ -51,11 +51,11 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
         ..Default::default()
     };
     assert_eq!(
-        ActivePolicy::select(enabled_no_limit, || true),
+        ActivePolicy::select(enabled_no_limit, None, || true),
         PolicyResolution::Run(ActivePolicy::Available)
     );
     assert_eq!(
-        ActivePolicy::select(enabled_no_limit, || false),
+        ActivePolicy::select(enabled_no_limit, None, || false),
         PolicyResolution::Unavailable
     );
 
@@ -66,7 +66,7 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
     };
     let mut probed_limit = false;
     assert_eq!(
-        ActivePolicy::select(with_limit, || {
+        ActivePolicy::select(with_limit, None, || {
             probed_limit = true;
             false
         }),
@@ -326,15 +326,18 @@ async fn report_only_keeps_live_connection_and_active_mode_closes_it() {
     let (record, _registration) = fx.register_conn();
     let closing = fx.engine.table.closing();
 
-    watchdog.apply(Some(WatchdogConfig {
-        report_only: true,
-        ..config
-    }));
+    watchdog.apply(
+        WatchdogConfig {
+            report_only: true,
+            ..config
+        },
+        true,
+    );
     wait_for_pressure(MemoryPressure::Critical).await;
     assert!(!closing.is_cancelled());
     assert!(!record.is_closed());
 
-    watchdog.apply(Some(config));
+    watchdog.apply(config, true);
     tokio::time::timeout(PATIENCE, closing.cancelled())
         .await
         .unwrap();
@@ -385,13 +388,13 @@ async fn repeating_live_config_does_not_rearm_an_already_triggered_watchdog() {
     let (watchdog, tracker) = fx.watchdog(source.clone());
     let cfg = limit(100 * MIB);
     let (old, _old_registration) = fx.register_conn();
-    watchdog.apply(Some(cfg));
+    watchdog.apply(cfg, true);
     wait_for_pressure(MemoryPressure::Critical).await;
     assert!(old.is_closed());
 
     let (new, _new_registration) = fx.register_conn();
     let samples = source.samples.load(Ordering::SeqCst);
-    watchdog.apply(Some(cfg));
+    watchdog.apply(cfg, true);
     assert_eq!(watchdog.active_config(), Some(cfg));
     watchdog.notify_external_pressure();
     source.wait_for_next_sample(samples).await;
@@ -403,7 +406,7 @@ async fn repeating_live_config_does_not_rearm_an_already_triggered_watchdog() {
 }
 
 #[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logged(pub(super) Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for Logged {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         lock(&self.0).extend_from_slice(bytes);
@@ -438,16 +441,16 @@ async fn an_unreadable_probe_stops_the_watchdog_and_warns_once_each_time_one_wou
             .count()
     };
 
-    watchdog.apply(Some(config));
+    watchdog.apply(config, true);
     assert_eq!(watchdog.active_config(), None);
     assert_eq!(warnings(), 1);
 
     *lock(&source.supported) = true;
-    watchdog.apply(Some(config));
+    watchdog.apply(config, true);
     assert_eq!(watchdog.active_config(), Some(config));
 
     *lock(&source.supported) = false;
-    watchdog.apply(Some(config));
+    watchdog.apply(config, true);
     assert_eq!(
         watchdog.active_config(),
         Some(config),
@@ -455,10 +458,13 @@ async fn an_unreadable_probe_stops_the_watchdog_and_warns_once_each_time_one_wou
     );
     assert_eq!(warnings(), 1);
 
-    watchdog.apply(Some(WatchdogConfig {
-        safety_margin: MIB,
-        ..config
-    }));
+    watchdog.apply(
+        WatchdogConfig {
+            safety_margin: MIB,
+            ..config
+        },
+        true,
+    );
     assert_eq!(watchdog.active_config(), None);
     assert_eq!(warnings(), 2);
 
@@ -484,7 +490,7 @@ async fn the_line_of_an_enforced_trigger_begins_as_hosts_match_it() {
 
     let source = ControllableSource::new(false, sample(96 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.apply(Some(limit(100 * MIB)));
+    watchdog.apply(limit(100 * MIB), true);
     source.wait_for_next_sample(0).await;
     watchdog.stop();
     finish_tasks(tracker).await;

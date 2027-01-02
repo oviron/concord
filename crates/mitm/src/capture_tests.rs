@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::capture::{BodyPart, ContentKind, ExchangeQuery, StatusClass};
 use bytes::Bytes;
+use concord_common::pressure::MemoryPressure;
 use concord_common::sync::lock;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::json;
@@ -11,7 +12,6 @@ use serde_json::json;
 use concord_config::mitm::MitmDef;
 
 use crate::capture::{Action, AnsweredBy, ExchangeSummary};
-use crate::limits::PRESSURE_RELAY;
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{ScriptProgram, ScriptResponse, ScriptResult, ScriptRuntime};
 use crate::testing::{
@@ -550,36 +550,23 @@ async fn a_body_is_kept_up_to_the_size_limit() {
 }
 
 #[tokio::test]
-async fn bodies_are_left_out_and_let_go_under_memory_pressure() {
+async fn bodies_are_kept_however_short_memory_runs() {
     let (_server, rig) = tls_rig(encoding_handler(), &["http/1.1"]).await;
     capture(&rig, section(json!({}))).await;
     let mut client = rig.client().await;
-    client.get("/plain").await;
-    let kept = settled(&rig, "conn-1", 1).await[0].id;
-    assert_eq!(
-        rig.mitm
-            .body(kept, true, BodyPart::WHOLE)
-            .unwrap()
-            .unwrap()
-            .data,
-        BODY_TEXT.as_bytes()
-    );
-    let captures = rig.mitm.engine().unwrap().core.shared.captures.clone();
-    let held = captures.tracked_bytes();
-
-    rig.mitm.set_pressure(PRESSURE_RELAY);
-    let body = rig.mitm.body(kept, true, BodyPart::WHOLE).unwrap().unwrap();
-    assert!(body.data.is_empty() && body.truncated);
-    assert!(captures.tracked_bytes() <= held - BODY_TEXT.len() as i64);
-
-    client.get("/plain").await;
-    let summaries = settled(&rig, "conn-1", 2).await;
-    let body = rig
-        .mitm
-        .body(summaries[1].id, true, BodyPart::WHOLE)
-        .unwrap()
-        .unwrap();
-    assert!(body.data.is_empty() && body.truncated, "{body:?}");
+    let levels = [MemoryPressure::Warning, MemoryPressure::Critical];
+    for (at, level) in levels.into_iter().enumerate() {
+        client.get("/plain").await;
+        let before = settled(&rig, "conn-1", 2 * at + 1).await[2 * at].id;
+        rig.mitm.set_pressure(level);
+        rig.mitm.release_caches();
+        client.get("/plain").await;
+        let during = settled(&rig, "conn-1", 2 * at + 2).await[2 * at + 1].id;
+        for id in [before, during] {
+            let body = rig.mitm.body(id, true, BodyPart::WHOLE).unwrap().unwrap();
+            assert_eq!(body.data, BODY_TEXT.as_bytes(), "{level:?}");
+        }
+    }
 }
 
 #[tokio::test]

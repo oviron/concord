@@ -3,7 +3,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use concord_api::Control;
 use concord_common::sync::{AtomicU64, lock};
@@ -70,10 +70,6 @@ pub(crate) fn next_id(ids: &AtomicU64) -> u64 {
     ids.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock(mutex)
-}
-
 /// The sessions of one core. Each is a connection of the RPC server that lives
 /// until its host closes it or its receiver reports the host gone.
 pub struct Hub {
@@ -101,7 +97,7 @@ impl Hub {
     pub fn open(self: &Arc<Self>, receiver: Box<dyn Receiver>) -> u64 {
         let id = next_id(&self.next);
         let (input, frames) = mpsc::unbounded_channel();
-        locked(&self.sessions).insert(id, input);
+        lock(&self.sessions).insert(id, input);
         notice(false, format!("session {id} opened"));
         let hub = self.clone();
         self.handle.spawn(async move {
@@ -112,7 +108,7 @@ impl Hub {
                     receiver,
                 })
                 .await;
-            locked(&hub.sessions).remove(&id);
+            lock(&hub.sessions).remove(&id);
             notice(false, format!("session {id} ended"));
         });
         id
@@ -121,7 +117,7 @@ impl Hub {
     /// One complete message. `false` when the session is gone. A message above the server's
     /// limit is not copied: the session answers it `payload_too_large`, as the IPC framing does.
     pub fn send(&self, session: u64, message: &[u8]) -> bool {
-        let Some(input) = locked(&self.sessions).get(&session).cloned() else {
+        let Some(input) = lock(&self.sessions).get(&session).cloned() else {
             return false;
         };
         let len = message.len() as u64;
@@ -135,7 +131,7 @@ impl Hub {
 
     /// Ends the session, cancelling everything it started. Closing twice is harmless.
     pub fn close(&self, session: u64) {
-        locked(&self.sessions).remove(&session);
+        lock(&self.sessions).remove(&session);
     }
 
     /// A descriptor the host opened for the core, to be named by `tun.start`. Ownership moves to the core.

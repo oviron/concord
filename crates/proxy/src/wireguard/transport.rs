@@ -8,9 +8,7 @@ use std::task::Poll;
 
 use arc_swap::ArcSwap;
 use bytes::BytesMut;
-use concord_common::{
-    Address, Datagram, PacketBuf, PacketSession, RecvBatch, recv_packet, send_packet,
-};
+use concord_common::{Address, Datagram, PacketSession, RecvBatch, recv_packet, send_slice};
 use concord_platform::{UDP_BATCH, UdpBatch, is_unconnected_icmp_report};
 use gotatun::packet::{Packet, PacketBufPool, WgData};
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
@@ -28,25 +26,22 @@ const HEADER_LEN: usize = 4;
 /// Set once the wire fails: gotatun's receive task ends on its first error and is not
 /// restarted, so the tunnel cannot recover. Tripping it also ends the stack over the tunnel,
 /// which fails the flows parked there.
-#[derive(Default)]
 pub(super) struct Breaker {
     tripped: AtomicBool,
-    stack: Option<StackDriver>,
+    stack: StackDriver,
 }
 
 impl Breaker {
     pub(super) fn new(stack: StackDriver) -> Self {
         Breaker {
             tripped: AtomicBool::new(false),
-            stack: Some(stack),
+            stack,
         }
     }
 
     fn trip(&self) {
         self.tripped.store(true, Ordering::Relaxed);
-        if let Some(stack) = &self.stack {
-            stack.stop();
-        }
+        self.stack.stop();
     }
 
     pub(super) fn tripped(&self) -> bool {
@@ -197,9 +192,7 @@ impl WireSend {
                 out.socket.send_to(datagram, destination).await.map(|_| ())
             }
             SendHalf::Session(session) => {
-                let mut out = PacketBuf::with_headroom(session.headroom());
-                out.extend_from_slice(datagram);
-                send_packet(&**session, &mut out, &Address::from(destination))
+                send_slice(&**session, datagram, &Address::from(destination))
                     .await
                     .map_err(|err| self.fail(err))
             }
@@ -467,7 +460,20 @@ impl UdpRecv for WireRecv {
     reason = "the test talks to loopback sockets directly"
 )]
 mod tests {
+    use concord_common::PacketBuf;
+
     use super::*;
+    use crate::stack::{Stack, StackConfig};
+
+    fn breaker() -> Arc<Breaker> {
+        let config = StackConfig {
+            addrs: Vec::new(),
+            mtu: 1280,
+        };
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+        let stack = Stack::start_within(&config, None, &tasks);
+        Arc::new(Breaker::new(stack.driver))
+    }
 
     #[tokio::test]
     async fn reserved_bytes_are_written_to_a_peer_and_cleared_on_receipt() {
@@ -481,7 +487,7 @@ mod tests {
             carrier: Carrier::Sockets(vec![ours.clone()]),
             reserved,
             amnezia: None,
-            broken: Arc::default(),
+            broken: breaker(),
             largest: 0,
         };
         let (send, mut recv) = wire.split();
@@ -571,7 +577,7 @@ mod tests {
             carrier: Carrier::Sockets(vec![ours]),
             reserved: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             amnezia: None,
-            broken: Arc::default(),
+            broken: breaker(),
             largest: 0,
         };
         let (send, _recv) = wire.split();
@@ -609,7 +615,7 @@ mod tests {
             carrier: Carrier::Sockets(vec![ours]),
             reserved: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             amnezia: None,
-            broken: Arc::default(),
+            broken: breaker(),
             largest: 0,
         };
         let (_send, mut recv) = wire.split();
@@ -684,7 +690,7 @@ mod tests {
     }
 
     fn receiver(carrier: Carrier, mtu: usize) -> (WireRecv, Arc<Breaker>) {
-        let broken = Arc::<Breaker>::default();
+        let broken = breaker();
         let factory = WireFactory::new(carrier, Arc::default(), None, broken.clone(), mtu);
         (factory.0.unwrap().split().1, broken)
     }
@@ -796,7 +802,7 @@ mod tests {
         };
         let session = test_packets(quic, relay);
 
-        let broken = Arc::new(Breaker::default());
+        let broken = breaker();
         let wire = Wire {
             carrier: Carrier::Session(session),
             reserved: Arc::default(),

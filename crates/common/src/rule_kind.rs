@@ -64,6 +64,7 @@ rule_kinds! {
     SubRules "SubRules" "SUB-RULE",
     UrlRegex "URLRegex" "URL-REGEX",
     UserAgent "UserAgent" "USER-AGENT",
+    Protocol "Protocol" "PROTOCOL",
     Script "Script" "SCRIPT",
     Match "Match" "MATCH",
     And "AND" "AND",

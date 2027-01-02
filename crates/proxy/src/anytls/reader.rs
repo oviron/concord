@@ -1,15 +1,14 @@
 use std::io;
-use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use concord_common::BoxRead;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use tokio::io::{AsyncRead, ReadBuf};
 
 use super::frame::{
     CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
     CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING, HEADER,
 };
+use crate::reply_head::poll_some;
 
 pub(super) enum Frame {
     Data { sid: u32, payload: StreamBuffer },
@@ -96,7 +95,7 @@ impl FrameReader {
                 None => {
                     while self.filled < HEADER {
                         let rest = self.header.get_mut(self.filled..).unwrap_or_default();
-                        self.filled += ready!(poll_fill(&mut self.source, cx, rest))?;
+                        self.filled += ready!(poll_some(&mut self.source, cx, rest))?;
                     }
                     self.filled = 0;
                     let [cmd, ..] = self.header;
@@ -122,7 +121,7 @@ impl FrameReader {
                             .spare_mut()
                             .get_mut(..want)
                             .ok_or(io::ErrorKind::InvalidInput)?;
-                        let read = ready!(poll_fill(&mut self.source, cx, spare))?;
+                        let read = ready!(poll_some(&mut self.source, cx, spare))?;
                         payload.advance(read)?;
                     }
                     if let Some(Body::Data { sid, payload, .. }) = self.body.take() {
@@ -134,7 +133,7 @@ impl FrameReader {
                 }) => {
                     while *filled < payload.len() {
                         let rest = payload.get_mut(*filled..).unwrap_or_default();
-                        *filled += ready!(poll_fill(&mut self.source, cx, rest))?;
+                        *filled += ready!(poll_some(&mut self.source, cx, rest))?;
                     }
                     if let Some(Body::Control {
                         cmd, sid, payload, ..
@@ -148,7 +147,7 @@ impl FrameReader {
                     while *remaining > 0 {
                         let want = (*remaining).min(scratch.len());
                         let rest = scratch.get_mut(..want).unwrap_or_default();
-                        *remaining -= ready!(poll_fill(&mut self.source, cx, rest))?;
+                        *remaining -= ready!(poll_some(&mut self.source, cx, rest))?;
                     }
                     if let Some(Body::Discard {
                         after: AfterDiscard::Control { cmd, sid },
@@ -205,17 +204,4 @@ fn start(
         remaining: len,
         after,
     }))
-}
-
-fn poll_fill(
-    source: &mut BoxRead,
-    cx: &mut Context<'_>,
-    into: &mut [u8],
-) -> Poll<io::Result<usize>> {
-    let mut read = ReadBuf::new(into);
-    ready!(Pin::new(source).poll_read(cx, &mut read))?;
-    match read.filled().len() {
-        0 => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-        filled => Poll::Ready(Ok(filled)),
-    }
 }

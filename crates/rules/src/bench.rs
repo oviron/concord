@@ -48,6 +48,7 @@ fn sweep(program: &RouteProgram, kit: &Kit, flows: &[Flow]) -> Vec<u128> {
                     state.ip_resolved = true;
                 }
                 Step::NeedProcess => state.process_looked_up = true,
+                Step::NeedProtocol => state.protocol_looked_up = true,
                 Step::NeedScript { id, .. } => state.scripts.push((id, false)),
                 Step::Candidate { target: "PASS", .. } => run.skip(),
                 Step::Candidate {
@@ -89,6 +90,7 @@ fn sweep_mean_ns(program: &RouteProgram, kit: &Kit, flows: &[Flow], rounds: usiz
                         state.ip_resolved = true;
                     }
                     Step::NeedProcess => state.process_looked_up = true,
+                    Step::NeedProtocol => state.protocol_looked_up = true,
                     Step::NeedScript { id, .. } => state.scripts.push((id, false)),
                     Step::Candidate { target: "PASS", .. } => run.skip(),
                     Step::Candidate {
@@ -211,6 +213,7 @@ fn url_sweep(program: &RouteProgram, kit: &Kit, urls: &[String], rounds: usize) 
                 match run.step(&meta, &state, &ctx) {
                     Step::NeedIp => state.ip_resolved = true,
                     Step::NeedProcess => state.process_looked_up = true,
+                    Step::NeedProtocol => state.protocol_looked_up = true,
                     Step::NeedScript { id, .. } => state.scripts.push((id, false)),
                     Step::Candidate { .. } | Step::Done => break,
                 }

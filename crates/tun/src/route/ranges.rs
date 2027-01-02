@@ -1,4 +1,4 @@
-use concord_common::cidr::{cover, from_bits, merge_ranges};
+use concord_common::cidr::{from_bits, merge_ranges, subtract, subtract_ranges};
 
 use super::Os;
 use crate::options::{IdRange, Prefix, TunOptions};
@@ -12,55 +12,9 @@ fn everything(v4: bool) -> Prefix {
     }
 }
 
-fn merge(mut spans: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+fn merge(mut spans: Vec<[u128; 2]>) -> Vec<[u128; 2]> {
     merge_ranges(&mut spans, |last| last.saturating_add(1));
     spans
-}
-
-fn subtract_spans(keep: Vec<(u128, u128)>, remove: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut out = Vec::with_capacity(keep.len());
-    for (mut start, end) in keep {
-        let mut open = true;
-        for &(r_start, r_end) in remove {
-            if r_end < start || r_start > end {
-                continue;
-            }
-            if r_start > start {
-                out.push((start, r_start - 1));
-            }
-            if r_end >= end {
-                open = false;
-                break;
-            }
-            start = r_end + 1;
-        }
-        if open {
-            out.push((start, end));
-        }
-    }
-    out
-}
-
-/// `include` minus `exclude`, as the smallest list of prefixes, for one address family at a time.
-pub fn subtract(include: &[Prefix], exclude: &[Prefix]) -> Vec<Prefix> {
-    let mut out = Vec::new();
-    for v4 in [true, false] {
-        let keep: Vec<_> = include
-            .iter()
-            .filter(|prefix| prefix.is_ipv4() == v4)
-            .map(Prefix::range)
-            .collect();
-        let remove: Vec<_> = exclude
-            .iter()
-            .filter(|prefix| prefix.is_ipv4() == v4)
-            .map(Prefix::range)
-            .collect();
-        let spans = subtract_spans(merge(keep), &merge(remove));
-        for (start, end) in spans {
-            out.extend(cover(v4, start, end));
-        }
-    }
-    out
 }
 
 fn eight_ranges(v4: bool) -> Vec<Prefix> {
@@ -137,11 +91,11 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
     out
 }
 
-fn id_spans(ranges: &[IdRange]) -> Vec<(u128, u128)> {
+fn id_spans(ranges: &[IdRange]) -> Vec<[u128; 2]> {
     merge(
         ranges
             .iter()
-            .map(|range| (u128::from(range.start), u128::from(range.end)))
+            .map(|range| [range.start, range.end].map(u128::from))
             .collect(),
     )
 }
@@ -152,12 +106,12 @@ pub fn excluded_uids(include: &[IdRange], exclude: &[IdRange]) -> Vec<IdRange> {
     let spans = if include.is_empty() {
         id_spans(exclude)
     } else {
-        let inside = subtract_spans(id_spans(include), &id_spans(exclude));
-        subtract_spans(vec![(0, u128::from(USER_END))], &merge(inside))
+        let inside = subtract_ranges(id_spans(include), &id_spans(exclude));
+        subtract_ranges(vec![[0, u128::from(USER_END)]], &merge(inside))
     };
     spans
         .into_iter()
-        .map(|(start, end)| IdRange {
+        .map(|[start, end]| IdRange {
             start: start as u32,
             end: end as u32,
         })

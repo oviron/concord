@@ -275,7 +275,7 @@ fn datagram(session: u32) -> Bytes {
 async fn an_idle_udp_session_ends_and_frees_its_id() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
-    let sessions = Sessions::<String>::default();
+    let sessions = Sessions::default();
     let (_, inbox) = sessions.register(|_| Some(7)).unwrap();
     tokio::time::pause();
     let session = IdleSession::new(inbox, |idle| {

@@ -15,6 +15,7 @@ pub enum RuleNeed {
     Source,
     Inbound,
     Http,
+    Opening,
     Script,
 }
 
@@ -113,8 +114,8 @@ dto! {
         #[serde(default)]
         pub mitm_capture: bool,
         /// The fingerprint of the CA the host has just found the device trusting, empty when it
-        /// trusts none. While the profile pins a `ca-fingerprint`, TLS is decrypted only when
-        /// this agrees with it. Absent leaves the profile's choice alone.
+        /// trusts none. TLS is decrypted only under this CA, also where the profile pins no
+        /// `ca-fingerprint`. Absent leaves the profile's choice alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mitm_trusted_ca: Option<String>,
         /// Process memory watchdog override: `true` enables it; `false` clears the host override
@@ -178,10 +179,9 @@ dto! {
     }
 
     /// What a replay takes from the platform at this start. Nothing here is saved: an absent or
-    /// empty value leaves the controller closed, the loopback credential cleared and no CA
-    /// trusted, whatever an earlier apply or replay gave. The controller's address and origins are
-    /// for a host that has saved nothing yet and starts from its legacy setup; a saved apply
-    /// keeps its own.
+    /// empty value leaves the controller closed and the loopback credential cleared, whatever an
+    /// earlier apply or replay gave. The controller's address and origins are for a host that has
+    /// saved nothing yet and starts from its legacy setup; a saved apply keeps its own.
     #[derive(Default)]
     pub struct PlatformInput {
         #[serde(flatten)]

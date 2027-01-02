@@ -412,6 +412,25 @@ async fn a_flow_that_opens_with_a_dtls_record_ends_once_idle_as_dtls() {
     assert!(rig.inner().table.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_flow_that_goes_idle_is_recorded_as_timed_out() {
+    let rig = rig();
+    let (_service, addr) = udp_service(Ipv4Addr::LOCALHOST.into()).await;
+    let admitted = admit(rig.inner(), meta(Network::Udp, peer(40000), addr))
+        .await
+        .unwrap();
+    let closing = rig.inner().table.closing();
+    let registration =
+        register(rig.inner(), &admitted, &CancellationToken::new(), &closing).unwrap();
+    let socket = connect_udp(&admitted).await.unwrap();
+    let client = Peer::new(40000);
+    let (_queue, mut queued) = mpsc::channel(1);
+    let tracked = registration.tracked();
+    let idle = Duration::from_secs(60);
+    exchange(&socket, &mut queued, &*client.reply, tracked, addr, idle).await;
+    assert_eq!(tracked.record.settle_end().reason, EndReason::Timeout);
+}
+
 #[tokio::test]
 async fn only_the_target_answers_a_flow() {
     let rig = rig();

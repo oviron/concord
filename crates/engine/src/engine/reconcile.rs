@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +71,7 @@ impl Engine {
     pub(super) async fn plan_mesh_for_setup(
         &self,
         applied: &Applied,
+        own_ports: BTreeSet<u16>,
     ) -> Result<concord_mesh::MeshPlan, concord_mesh::Stale> {
         let Some(spec) = applied.mesh.clone() else {
             return Ok(self.env.mesh.prepare_clear().await);
@@ -81,6 +83,7 @@ impl Engine {
         };
         let inbound = concord_mesh::Inbound {
             ports: applied.peer_ports.clone(),
+            own_ports,
             handler: self.env.peer_handler.clone(),
         };
         let candidate = concord_mesh::Candidate {
@@ -105,7 +108,8 @@ impl Engine {
         let mut state = self.admitted(ticket).await?;
         if let Some(applied) = &state.applied {
             let controller = &applied.general.external_controller;
-            peer_ports::refuse_own_ports(applied, controller, system_proxy)?;
+            let own_ports = peer_ports::refuse_own_ports(applied, controller, system_proxy)?;
+            self.env.mesh.set_own_ports(own_ports);
         }
         state.listeners.set_system_proxy(system_proxy);
         let engine = Arc::clone(self);

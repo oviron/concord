@@ -287,7 +287,7 @@ pub(crate) mod tests {
         let store = UsageStore::default();
         assert_eq!(take(&store, &table, &tasks).id, 0);
 
-        let registration = table.register(record("a.example.com", "HK"), 0);
+        let registration = table.register(record("a.example.com", "HK"));
         registration.tracked().uploaded(3);
         registration.tracked().downloaded(5);
         let first = take(&store, &table, &tasks);
@@ -309,7 +309,7 @@ pub(crate) mod tests {
     async fn only_what_moves_while_recording_is_counted() {
         let (table, tasks) = setup();
         let store = UsageStore::default();
-        let held = table.prepare(record("a.example.com", "HK"), 0);
+        let held = table.prepare(record("a.example.com", "HK"));
         held.tracked().uploaded(100);
         assert_eq!(take(&store, &table, &tasks).id, 0);
         table.list(held.tracked());
@@ -317,7 +317,7 @@ pub(crate) mod tests {
         let first = take(&store, &table, &tasks);
         assert_eq!(bytes(&first), [("example.com", 3, 0)]);
 
-        let closed = table.register(record("b.example.org", "HK"), 0);
+        let closed = table.register(record("b.example.org", "HK"));
         closed.tracked().uploaded(9);
         drop(closed);
         store.stop(&table);
@@ -336,7 +336,7 @@ pub(crate) mod tests {
         let store = UsageStore::default();
         take(&store, &table, &tasks);
 
-        let held = table.prepare(record("a.example.com", "HK"), 0);
+        let held = table.prepare(record("a.example.com", "HK"));
         held.tracked().uploaded(4);
         drop(held);
 
@@ -357,7 +357,7 @@ pub(crate) mod tests {
     async fn the_slot_that_ends_gets_what_was_not_yet_counted() {
         let (table, tasks) = setup();
         let store = UsageStore::new(wall_clock);
-        let registration = table.register(record("a.example.com", "HK"), 0);
+        let registration = table.register(record("a.example.com", "HK"));
         take(&store, &table, &tasks);
         let slot = |index: u64| (1000 + index) * SLOT_SECONDS;
         let one_slot = Duration::from_secs(SLOT_SECONDS);
@@ -391,7 +391,7 @@ pub(crate) mod tests {
         let store = UsageStore::default();
         take(&store, &table, &tasks);
         for host in ["a.example.com", "b.example.org", "c.example.net"] {
-            table.register(record(host, "HK"), 0).tracked().uploaded(1);
+            table.register(record(host, "HK")).tracked().uploaded(1);
         }
         let one = Names.entry(&entry_of(
             &UsageKey {
@@ -420,7 +420,7 @@ pub(crate) mod tests {
 
         let long = "n".repeat(4 * one);
         table
-            .register(record("a.example.com", &long), 0)
+            .register(record("a.example.com", &long))
             .tracked()
             .uploaded(6);
         let batch = store.take(&table, &tasks, one, &Names).unwrap();

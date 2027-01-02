@@ -1,6 +1,5 @@
 use concord_common::http_text::canonical_header;
-use concord_config::mitm::{DataType, MULTILINE};
-use http::header::HeaderMap;
+use concord_config::mitm::{MULTILINE, MapLocalBody, MapLocalDef};
 
 use super::{BodyAction, BodyRewrite, HeaderEdit, HeaderRewrite, MapLocal, UrlRewrite};
 use crate::heads::HeadConditions;
@@ -145,33 +144,32 @@ impl BodyRewrite {
     }
 }
 
-/// `data_type` and `data` as the line gave them; `header` holds the line's own headers, without
-/// the content type the data implies.
-pub(super) fn map_local_view(
-    rule: &MapLocal,
-    data_type: DataType,
-    data: &str,
-    request: bool,
-    header: &HeaderMap,
-) -> LineView {
-    let content_type = rule
-        .header
-        .get(http::header::CONTENT_TYPE)
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-        .unwrap_or_default();
-    LineView::MapLocal(MapLocalView {
-        pattern: source(&rule.pattern),
-        request_head: rule.conditions.request.as_ref().map(source),
-        data_type,
-        data: data.to_string(),
-        status: (!request).then(|| rule.status.as_u16()),
-        headers: header
-            .iter()
-            .map(|(name, value)| HeaderView {
-                name: canonical_header(name.as_str()),
-                value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
-            })
-            .collect(),
-        content_type,
-    })
+impl MapLocal {
+    /// `def` is the line it was compiled from, whose headers lack the content type its data implies.
+    pub(crate) fn view(&self, def: &MapLocalDef) -> LineView {
+        let content_type = self
+            .header
+            .get(http::header::CONTENT_TYPE)
+            .map(header_text)
+            .unwrap_or_default();
+        LineView::MapLocal(MapLocalView {
+            pattern: source(&self.pattern),
+            request_head: self.conditions.request.as_ref().map(source),
+            data_type: def.body.data_type(),
+            data: match def.body {
+                MapLocalBody::TinyGif => String::new(),
+                _ => def.data.clone(),
+            },
+            status: (!def.request).then(|| self.status.as_u16()),
+            headers: def
+                .header
+                .iter()
+                .map(|(name, value)| HeaderView {
+                    name: canonical_header(name.as_str()),
+                    value: header_text(value),
+                })
+                .collect(),
+            content_type,
+        })
+    }
 }

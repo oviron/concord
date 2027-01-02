@@ -251,10 +251,10 @@ pub(super) fn admits(
 }
 
 /// What the lock reads of a peer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Candidate<'a> {
-    pub(crate) key: &'a NodePublicKey,
-    pub(crate) signature: &'a [u8],
+#[derive(Debug)]
+pub(crate) struct Candidate {
+    pub(crate) key: NodePublicKey,
+    pub(crate) signature: Vec<u8>,
     /// Needs no signature, but is still dropped if its key was rotated away.
     pub(crate) unsigned_peer_api_only: bool,
 }
@@ -271,7 +271,7 @@ pub(crate) enum Refusal {
 
 /// One verdict for each of `peers`, which must be all of them: a signature can put another
 /// peer's key out of use.
-pub(super) fn refusals(state: &State, peers: &[Candidate<'_>]) -> Vec<Option<Refusal>> {
+pub(super) fn refusals(state: &State, peers: &[Candidate]) -> Vec<Option<Refusal>> {
     let mut rotated_away = BTreeSet::new();
     let mut by_wrapping: BTreeMap<Vec<u8>, Vec<(NodeBytes, usize)>> = BTreeMap::new();
     let mut verdicts: Vec<_> = peers
@@ -284,7 +284,7 @@ pub(super) fn refusals(state: &State, peers: &[Candidate<'_>]) -> Vec<Option<Ref
                 return Some(Refusal::Unsigned);
             }
             let node = *peer.key.export().as_bytes();
-            let rotation = match check(state, &node, peer.signature) {
+            let rotation = match check(state, &node, &peer.signature) {
                 Ok(rotation) => rotation?,
                 Err(why) => {
                     tracing::debug!("[Tailscale] a peer's signature does not count: {why}");
@@ -430,13 +430,11 @@ mod tests {
         let rotated = |n, inner| signed(SigKind::Rotation, Some(n), Some(inner), &wrapping);
         let direct = || first(SigKind::Direct, Some(1));
         let refused = |signatures: &[(u8, Vec<u8>)]| {
-            let keys: Vec<_> = signatures.iter().map(|(n, _)| node(*n)).collect();
             let peers: Vec<_> = signatures
                 .iter()
-                .zip(&keys)
-                .map(|((_, signature), key)| Candidate {
-                    key,
-                    signature,
+                .map(|(n, signature)| Candidate {
+                    key: node(*n),
+                    signature: signature.clone(),
                     unsigned_peer_api_only: false,
                 })
                 .collect();
@@ -479,18 +477,15 @@ mod tests {
             [None, None, Some(Refusal::Unsigned)]
         ));
 
-        let (one, two) = (node(1), node(2));
-        let exempt = Candidate {
-            key: &one,
-            signature: &[],
-            unsigned_peer_api_only: true,
-        };
-        let newer = encoded(&rotated(2, direct()));
         let both = [
-            exempt,
             Candidate {
-                key: &two,
-                signature: &newer,
+                key: node(1),
+                signature: Vec::new(),
+                unsigned_peer_api_only: true,
+            },
+            Candidate {
+                key: node(2),
+                signature: encoded(&rotated(2, direct())),
                 unsigned_peer_api_only: false,
             },
         ];

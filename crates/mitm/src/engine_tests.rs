@@ -580,7 +580,7 @@ async fn skips_verifying_only_the_hosts_listed_for_it() {
 }
 
 #[tokio::test]
-async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
+async fn a_ca_decrypts_only_while_the_host_finds_it_trusted() {
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let fingerprint = rig
         .mitm
@@ -605,10 +605,10 @@ async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
     assert!(decrypts(Some(&fingerprint.replace(':', "").to_lowercase())));
     rig.config(json!({"enable": true, "hostname": ["example.test"]}))
         .await;
-    assert!(
-        decrypts(Some("")),
-        "a config that pins no CA decrypts whatever the host found"
-    );
+    assert!(!decrypts(Some("")));
+    assert!(decrypts(Some(&fingerprint)));
+    assert!(!decrypts(Some("")));
+    assert!(decrypts(None));
 }
 
 /// How a TLS connection to `example.test` was set up, `None` when it is left to be relayed.
@@ -3180,12 +3180,13 @@ async fn dropping_only_the_pin_lets_the_handshake_it_chose_finish() {
 }
 
 #[tokio::test]
-async fn the_hosts_word_does_not_revoke_what_an_unpinned_section_chose() {
+async fn trust_withdrawn_revokes_what_an_unpinned_section_chose() {
     let (_server, rig, _) = pinned_rig().await;
     rig.config(unpinned()).await;
-    let (mut near, _offer, finished) = before_finished(&rig).await;
+    let (mut near, mut offer, finished) = before_finished(&rig).await;
     rig.mitm.set_trusted_ca(Some(String::new()));
-    assert_decrypted(&rig, &mut near, &finished).await;
+    rig.mitm.set_trusted_ca(None);
+    assert_never_decrypted(&rig, &mut near, &mut offer, &finished).await;
 }
 
 #[tokio::test]

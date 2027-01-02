@@ -1,12 +1,15 @@
 use std::sync::atomic::Ordering;
 
+use concord_common::FlowProtocol;
 use concord_common::sync::lock;
 use http::Request;
 use http_body_util::Full;
 use serde_json::json;
 
 use crate::capture::AnsweredBy;
-use crate::testing::{Client, Handler, Reply, Rig, flow, rig_for, start_server};
+use crate::script::ScriptDial as _;
+use crate::session::{Scheme, Session, SessionDial};
+use crate::testing::{Client, Handler, Reply, Rig, TestServer, flow, rig_for, start_server};
 
 fn named(name: &'static str) -> Handler {
     std::sync::Arc::new(move |seen| Reply::ok(&format!("{name}|{}", seen.path)))
@@ -243,4 +246,92 @@ async fn each_captured_request_names_its_rule_and_chain() {
             row("URL-REWRITE", r"^https://e\.test/ad", "REJECT"),
         ]
     );
+}
+
+/// A rig that decrypts `a.test` and sends what is under `/same` and `/other` on to the
+/// same address and to `b.test` under the other scheme.
+async fn moving(server: &TestServer, to: &str, port: u16) -> Rig {
+    let rig = rig_for(server, None);
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["a.test"],
+            "skip-server-cert-verify": true,
+            "url-rewrite": [
+                format!(r"^https?://a\.test/same {to}://a.test:{port}/moved"),
+                format!(r"^https?://a\.test/other {to}://b.test/moved"),
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    rig
+}
+
+fn carried(rig: &Rig) -> Vec<Option<FlowProtocol>> {
+    lock(&rig.dialer.flows)
+        .iter()
+        .map(|(flow, _)| flow.carries)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_rewritten_from_https_to_http_is_dialed_as_http() {
+    let tls = start_server(true, &["http/1.1"], named("tls")).await;
+    let plain = start_server(false, &[], named("plain")).await;
+    let rig = moving(&tls, "http", 443).await;
+    let mut client = Client::tls(&rig, "a.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/kept").await.text(), "tls|/kept");
+    rig.dialer.route("a.test", plain.addr);
+    rig.dialer.route("b.test", plain.addr);
+    assert_eq!(client.get("/same").await.text(), "plain|/moved");
+    assert_eq!(client.get("/other").await.text(), "plain|/moved");
+    let (http, https) = (Some(FlowProtocol::Http), Some(FlowProtocol::Https));
+    assert_eq!(carried(&rig), [https, http, http]);
+}
+
+#[tokio::test]
+async fn a_request_rewritten_from_http_to_https_is_dialed_as_https() {
+    let tls = start_server(true, &["http/1.1"], named("tls")).await;
+    let plain = start_server(false, &[], named("plain")).await;
+    let rig = moving(&plain, "https", 80).await;
+    let mut client = Client::plain(&rig, "a.test", 80).await;
+    assert_eq!(client.get("/kept").await.text(), "plain|/kept");
+    rig.dialer.route("a.test", tls.addr);
+    rig.dialer.route("b.test", tls.addr);
+    assert_eq!(client.get("/same").await.text(), "tls|/moved");
+    assert_eq!(client.get("/other").await.text(), "tls|/moved");
+    let (http, https) = (Some(FlowProtocol::Http), Some(FlowProtocol::Https));
+    assert_eq!(carried(&rig), [http, https, https]);
+}
+
+#[tokio::test]
+async fn a_request_to_the_same_address_under_another_scheme_is_routed_on_its_own() {
+    let tls = start_server(true, &["http/1.1"], named("tls")).await;
+    let plain = start_server(false, &[], named("plain")).await;
+    let rig = moving(&tls, "http", 443).await;
+    let mut client = Client::tls(&rig, "a.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/kept").await.text(), "tls|/kept");
+    rig.dialer
+        .route_url("http://a.test:443/", "B", Some(plain.addr));
+    assert_eq!(client.get("/same").await.text(), "plain|/moved");
+    let moved = Some("http://a.test:443/moved".to_string());
+    assert_eq!(routed(&rig), [None, moved]);
+}
+
+#[tokio::test]
+async fn a_connection_a_script_opens_does_not_carry_the_protocol_of_its_session() {
+    let server = start_server(true, &["http/1.1"], named("origin")).await;
+    let rig = moving(&server, "http", 443).await;
+    let core = rig.mitm.engine().unwrap().core.clone();
+    let mut client = flow("a.test", 443);
+    client.carries = Some(FlowProtocol::Https);
+    let session = Session::new(core, Scheme::Https, "a.test".into(), client);
+    let dial = SessionDial { session };
+    dial.dial("a.test", 443).await.unwrap();
+    dial.dial("b.test", 443).await.unwrap();
+    assert_eq!(carried(&rig), [None, None]);
 }

@@ -8,13 +8,14 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-use super::arguments::{ArgumentDef, ArgumentKind, Arguments};
-use super::network::{bootstrap_server, dns_server};
+use super::arguments::Arguments;
+use super::network::{bootstrap_server, dns_server, list_edit};
 use super::rule::{Refusal, RuleReader};
 use super::source::{ListMark, numbered, section_name};
 use super::surge::Reader;
 use super::{
-    IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput, ModuleMeta, Unreadable,
+    ArgumentDef, ArgumentKind, IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput,
+    ModuleMeta, Unreadable,
 };
 use crate::mitm::module::{DomainEntry, InlineRule, ListEdit, ProviderKind, RuleSetSource};
 use crate::mitm::text::unquote;
@@ -407,7 +408,7 @@ fn read_hosts(reader: &mut Reader<'_>, hosts: &Map<String, Value>, lines: Option
         };
         let read = reader
             .network
-            .read_host(&format!("{host} = {targets}"), line);
+            .read_whole_host(&format!("{host} = {targets}"), line);
         reader.note_refused(line, read, None);
     }
 }
@@ -461,7 +462,7 @@ fn read_dns(
             } else {
                 ListMark::Insert
             };
-            ListEdit::of(mark, false, values)
+            list_edit(mark, false, values)
         };
         let servers = |items: &[String],
                        read: fn(&str) -> Option<String>|

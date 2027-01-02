@@ -1,7 +1,7 @@
 mod gost_relay;
 use self::gost_relay::gost_relay_opts;
 mod ss;
-use self::ss::parse_ss;
+use self::ss::{OBFS_HOST, parse_ss};
 mod tls;
 pub use self::tls::decode_ech_config;
 use self::tls::{
@@ -653,7 +653,8 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
         } else if out.obfs_mode == "jls" {
             out.jls = Some(jls_plugin(o)?);
         } else {
-            out.obfs_host = o.string("host")?;
+            let host = o.opt_string("host")?.filter(|host| !host.is_empty());
+            out.obfs_host = host.unwrap_or_else(|| OBFS_HOST.to_string());
         }
     }
     Ok(out)

@@ -9,7 +9,7 @@ use concord_common::sync::lock;
 use concord_common::{
     Address, Answer, AnswerGate, BoxStream, DialCx, FlowHandler as _, FlowMeta, InboundInfo,
     InboundKind, IpVersion, Network, NullSink, Outbound, OutboundInfo, OutboundKind, Special,
-    Stream,
+    Stream, TunnelMode,
 };
 use concord_net::LoopbackGuard;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -17,9 +17,10 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::runtime::Tunnel;
+use crate::runtime::{LiveOptions, Tunnel};
+use crate::sniff::{Dispatcher, DispatcherConfig};
 use crate::table::ConnTable;
-use crate::udp::tests::lifecycle::test_runtime;
+use crate::udp::tests::lifecycle::{profile_of, test_runtime, test_runtime_with_profile};
 
 const WITHIN: Duration = Duration::from_secs(5);
 
@@ -211,6 +212,15 @@ fn answering_through<O: Outbound + 'static>(
         proxy: Some(Arc::from("DIRECT")),
         rules: None,
     }));
+    answered(tunnel, held, inbound, scope)
+}
+
+fn answered<O>(
+    tunnel: Tunnel,
+    held: Arc<O>,
+    inbound: InboundInfo,
+    scope: CancellationToken,
+) -> Flow<O> {
     let meta = FlowMeta {
         dscp: 0,
         network: Network::Tcp,
@@ -287,6 +297,31 @@ async fn close_all_prevents_a_ready_dial_from_answering_the_client() {
         .unwrap();
     assert_eq!(n, 0);
     assert!(lock(&flow.seen).is_empty(), "{:?}", lock(&flow.seen));
+}
+
+#[tokio::test]
+async fn a_flow_ended_while_it_dials_does_not_take_the_connection() {
+    for by_scope in [false, true] {
+        let scope = CancellationToken::new();
+        let mut flow = answering_through(Held::arc(None), table(), scope.clone());
+        timeout(WITHIN, flow.held.entered.notified()).await.unwrap();
+
+        // On this single-thread runtime both are ready before the dial is polled again.
+        if by_scope {
+            scope.cancel();
+        } else {
+            flow.tunnel.table().close_all();
+        }
+        flow.held.open.notify_one();
+
+        let mut rest = Vec::new();
+        timeout(WITHIN, flow.client.read_to_end(&mut rest))
+            .await
+            .expect("the ended client stayed open")
+            .unwrap();
+        let taken = lock(&flow.held.far).is_some();
+        assert!(!taken, "dialed on after its end, by scope: {by_scope}");
+    }
 }
 
 #[tokio::test]
@@ -368,5 +403,41 @@ async fn an_answering_flow_whose_dial_connects_as_every_connection_closes_is_not
         .unwrap();
     assert!(lock(&flow.seen).is_empty(), "{:?}", lock(&flow.seen));
     assert!(lock(&flow.refused.kind).is_none());
+    drop(flow.tunnel);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answering_flow_read_for_a_protocol_rule_is_only_closed_when_it_cannot_connect() {
+    let held = Held::arc(Some(io::ErrorKind::ConnectionRefused));
+    let tunnel = Tunnel::with_udp_flows(
+        table(),
+        LoopbackGuard::new(false),
+        crate::test_tasks(),
+        None,
+    );
+    let _runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        held.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("rules: ['PROTOCOL,HTTPS,DIRECT', 'MATCH,DIRECT']"),
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let mut flow = answered(tunnel, held, inbound, CancellationToken::new());
+    timeout(WITHIN, flow.held.entered.notified()).await.unwrap();
+    assert_eq!(lock(&flow.seen).first(), Some(&"read"));
+
+    flow.held.open.notify_one();
+    let mut rest = Vec::new();
+    timeout(WITHIN, flow.client.read_to_end(&mut rest))
+        .await
+        .expect("the client was left open")
+        .unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(lock(&flow.seen).last(), Some(&"shutdown"));
     drop(flow.tunnel);
 }

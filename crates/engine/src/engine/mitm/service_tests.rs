@@ -9,7 +9,9 @@ use concord_common::{CoreEvent, EventSink, ResourceKind, ResourcePhase};
 use concord_config::mitm::module::{ResourceDef, ResourceKind as ModResKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleSpec};
 use concord_download::{FetchError, FetchHead, FetchRequest};
+use concord_mitm::Limits;
 use concord_net::LoopbackGuard;
+use concord_tls::TrustStore;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -17,15 +19,6 @@ use tokio_util::task::TaskTracker;
 use super::*;
 
 impl MitmService {
-    pub(crate) fn pressure(&self) -> i32 {
-        i32::from(
-            self.active
-                .load()
-                .as_ref()
-                .map_or(0, |active| active.mitm.pressure_level()),
-        )
-    }
-
     pub(crate) fn interceptor(
         &self,
     ) -> Option<Arc<dyn concord_common::intercept::ConnInterceptor>> {
@@ -113,7 +106,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         service.clone(),
         tasks.clone(),
         Default::default(),
-        false,
+        None,
     ));
     service
         .start(
@@ -154,13 +147,15 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     let prepared = service
         .prepare_apply(
             term,
-            &section,
-            vec![module],
-            Limits::defaults(),
-            trust,
-            Default::default(),
-            tasks.clone(),
-            true,
+            Applied {
+                section,
+                modules: vec![module],
+                limits: Limits::defaults(),
+                trust,
+                pins: Default::default(),
+                tasks: tasks.clone(),
+                etag_support: true,
+            },
         )
         .await
         .unwrap();

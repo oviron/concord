@@ -1,4 +1,5 @@
 use concord_common::{Network, RouteState};
+use concord_config::rule::RuleLines;
 use indexmap::IndexMap;
 
 use crate::geo::GeoFile;
@@ -1822,11 +1823,11 @@ fn a_broken_url_run_matches_lone_rule_http_need_and_error_order() {
         let merged = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
         let lone = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(1000));
         assert_eq!(
-            merged.set.reads_http(),
-            lone.set.reads_http(),
+            merged.set.reads().http,
+            lone.set.reads().http,
             "classical bad_at={bad_at}"
         );
-        assert!(merged.set.reads_http(), "classical bad_at={bad_at}");
+        assert!(merged.set.reads().http, "classical bad_at={bad_at}");
         for parsed in [&merged, &lone] {
             assert_eq!(parsed.set.count(), 7, "classical bad_at={bad_at}");
             assert_eq!(parsed.warnings.len(), 1, "classical bad_at={bad_at}");
@@ -2392,6 +2393,7 @@ fn a_trial_takes_what_it_cannot_decide_not_to_match_and_says_what_it_lacked() {
     for (condition, answer) in [
         ("PROCESS-NAME,x", "F [Process]"),
         ("URL-REGEX,/ad", "F [Http]"),
+        ("PROTOCOL,HTTPS", "F [Opening]"),
         ("NOT,((PROCESS-NAME,x))", "F [Process]"),
         ("NOT,((OR,((PROCESS-NAME,x),(DOMAIN,b))))", "F [Process]"),
         ("NOT,((AND,((PROCESS-NAME,x),(DOMAIN,b))))", "A []"),
@@ -2409,5 +2411,30 @@ fn a_trial_takes_what_it_cannot_decide_not_to_match_and_says_what_it_lacked() {
         let undecided = run.undecided();
         let needs: Vec<_> = undecided.iter().flat_map(|rule| &rule.needs).collect();
         assert_eq!(format!("{target} {needs:?}"), answer, "{condition}");
+    }
+}
+
+#[test]
+fn a_name_is_wanted_only_for_a_rule_of_a_module_that_can_match_one() {
+    let kit = Kit::new();
+    kit.sets.declare("names", Behavior::Domain);
+    kit.sets.declare("addresses", Behavior::IpCidr);
+    let wanted = |rule: &str, of_modules: usize| {
+        let mut lines: RuleLines = [rule, "MATCH,DIRECT"].into_iter().collect();
+        lines.of_modules = of_modules;
+        let program = RouteProgram::compile_lines(&lines, &IndexMap::new(), &kit.env(8)).unwrap();
+        program.modules_match_names()
+    };
+    for rule in [
+        "DOMAIN,a.test,REJECT",
+        "DOMAIN-KEYWORD,a,REJECT",
+        "RULE-SET,names,REJECT",
+        "AND,((DST-PORT,443),(NOT,((DOMAIN-SUFFIX,a.test)))),REJECT",
+    ] {
+        assert!(wanted(rule, 1), "{rule}");
+        assert!(!wanted(rule, 0), "{rule} of the profile");
+    }
+    for rule in ["DST-PORT,443,REJECT", "RULE-SET,addresses,REJECT"] {
+        assert!(!wanted(rule, 1), "{rule}");
     }
 }

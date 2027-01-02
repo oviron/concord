@@ -328,6 +328,10 @@ headline columns are each workload's metrics. What those do not say:
 - `tcp-duplex` and `page-load` are in no tier; name them with `--workloads`. A `tcp-duplex` trial in which either
   direction moves nothing fails, and its CPU per GB counts the bytes of both directions; the origin counts the upload
   and reports it over a second connection through the core.
+- The `direct-http` case is `direct` entered through the mixed port as an HTTP proxy. Its `tcp-*` workloads go by
+  `CONNECT`; `forward-rr` and `forward-crr`, which run on no other case, send plain requests with an absolute URI, so
+  the core parses each request and its answer. They carry `Proxy-Connection`, which both reference cores require to keep
+  the client's connection open. The case is in no tier; run it beside `direct` to tell the HTTP entry from the relay.
 - `udp-crr` counts a session lost when its echo has not come back in 250 ms (`error_pct`); `--crr-conns` beyond the
   core's UDP flow table (`MAX_FLOWS` in `crates/tunnel/src/udp/mod.rs`) runs its eviction.
 - `quiet` runs on the plain cases: context switches per minute, each a thread waking from a wait, and with

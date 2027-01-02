@@ -64,12 +64,15 @@ The control crates take what they need below `api` from the crate that owns it: 
 
 1. An inbound or the TUN stack produces `FlowMeta` and a `BoxStream` and calls `FlowHandler::handle_tcp`.
 2. Pre-handle: fake-ip reverse lookup, hosts; an unmapped fake-ip is dropped.
-3. Sniff: a bounded peek (TLS SNI, HTTP Host); the bytes are kept and replayed with `PeekedStream`.
+3. Sniff: a bounded peek (TLS SNI, HTTP Host); the bytes are kept and replayed with `PeekedStream`. A flow without a
+   name is also read when a module's rule matches by name, in the same peek as the profile's sniffing; that name is
+   seen only by the rules ahead of `Op::ModulesEnd` in the main list.
 4. MITM offer, when an interceptor is installed: it takes the flow, one its rules reject by the server name included, or
    hands it back. One whose client is still silent is dialed meanwhile, unless the rules reject it, and offered again if
    the client speaks before the server (`tunnel/src/tcp/silent.rs`); that dial is then used only if the flow is handed
    back after it connected.
 5. Route and dial, overlapped with reading the client's first bytes: the route program resolves IP and process lazily,
+   and a `PROTOCOL` rule it reaches waits for those bytes (`tunnel/src/opening.rs`);
    groups resolve to a leaf, the leaf's `Outbound::connect` dials through `Sockets`. The flow is dialed once, except
    where step 4 says otherwise, under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the
    target or server (in order, all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to
@@ -191,24 +194,25 @@ nothing to do under memory pressure. Transmit slots that grew to hold a segmente
 The driver is one Tokio task per queue (`tun/src/stack/driver.rs`). Each poll runs rounds of device reads, stack
 input, timers and transmit until nothing is left or Tokio's cooperative budget, which every device read and write
 draws on, is spent, and a poll that still has work wakes itself, which puts it behind the worker's other tasks. A
-round reads at most `RX_BATCH` packets; on macOS, the one device that returns more than one packet per read, a read
+round reads at most `RX_BATCH` packets; on macOS and iOS, whose utun returns more than one packet per read, a read
 asks for `RX_BATCH_START` at first, twice as many after a full read and half as many after one under half full. A TCP
-segment goes to the device straight from its send queue while nothing waits ahead of it, except on macOS where a batch
-would carry it. Such a write draws on the budget but does not stop at its end, since a refused segment would only be
+segment goes to the device straight from its send queue while nothing waits ahead of it, except on macOS and iOS where a
+batch would carry it. Such a write draws on the budget but does not stop at its end, since a refused segment would only be
 copied into the transmit pool; without offload a round instead ends after as many packets as the pool holds. Before each pass it drains its own poller under `OwnWake`
 (`stack/own_wake.rs`), so the wakes that drain raises for the driver itself do not send it back through the
 scheduler. On Linux and Android the device and the sockets of adopted sessions sit on a queue poller
 (`tun/src/reactor.rs`): while the driver is busy they stay there, and when it goes idle `Reactor::set_busy` parks on
 that poller until the waits have cost what moving each descriptor back to Tokio would, then moves them. The
 trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling" in
-`.agents/reference-choices/deliberate/tun.md`.
+`.agents/reference-choices/deliberate/tun.md`. The utun of an iOS packet tunnel refuses a packet its queue has no room
+for and never frees it, so `tun/src/device/gate.rs` holds packets back there by the interface's own packet count.
 
 ## Engine And Control Plane
 
 `concord-engine` owns home, platform, the event hub, `ConnTable`, selections, route counters, options, listeners and
 the current runtime. An apply is serialized: load the profile, compile the route program, build the runtime, swap it,
-then reconcile listeners, TUN and DNS; providers load afterwards and report `loaded`. A rejected profile falls back to
-the built-in empty config and says so, except that a core running its own profile keeps the config it runs.
+then reconcile listeners, TUN and DNS; providers load afterwards and report `loaded`. What runs after a rejected profile
+is in `docs/compatibility.md` (How Unsupported Input Is Handled).
 Background tasks belong to the engine's `TaskTracker` and are awaited on shutdown, up to a bound. Every other crate
 registers its tasks there through `concord_common::Tasks`. A config's
 nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the

@@ -14,10 +14,10 @@ use tokio::sync::OnceCell;
 use crate::client::ClientRef;
 use crate::dialer::Cx;
 use crate::engine::{Resolver, families};
-use crate::lru::LruCache;
 use crate::msg;
 use crate::resolver::batch_exchange;
 use crate::system::udp_client;
+use concord_common::lru::LruCache;
 
 const SCRIPT_CACHE_SIZE: usize = 4096;
 

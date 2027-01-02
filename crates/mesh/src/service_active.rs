@@ -1,5 +1,6 @@
 //! The active slot read through `Mesh`; a core reads the slot of the generation it staged.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use concord_common::sync::lock;
@@ -23,6 +24,10 @@ impl Mesh {
 
     pub fn running(&self) -> bool {
         self.inner.active.load().is_running()
+    }
+
+    pub fn own_ports(&self) -> Option<BTreeSet<u16>> {
+        self.inner.active.load().own_ports()
     }
 
     pub async fn wait_for_settled_waiters(&self, target: usize) {

@@ -8,6 +8,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::heads::HeadConditionsDef;
 use super::issue::LineError;
+use super::module::is_url;
 use super::pattern::{check_multiline, check_pattern};
 use super::text::{
     Field, decode_base64, key_value, quote, remainder, split_fields, texts, unquote,
@@ -21,6 +22,9 @@ pub struct UrlRewriteDef {
     pub head: Option<String>,
     pub replacement: String,
     pub action: UrlAction,
+    /// Takes no effect where it gives another host, as for a module without
+    /// [`ModulePermissions::destination`](super::modules::ModulePermissions).
+    pub same_host: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub struct BodyRewriteDef {
     pub pattern: String,
     pub conditions: HeadConditionsDef,
     pub action: BodyActionDef,
+    /// The line's format sets a body no size limit.
+    pub any_size: bool,
 }
 
 /// Where a `map-local` answer's body comes from: the line's `data` as text, a decoded
@@ -161,6 +167,7 @@ pub fn parse_url_rewrite(line: &str) -> Result<UrlRewriteDef, LineError> {
         head,
         replacement,
         action,
+        same_host: false,
     })
 }
 
@@ -182,6 +189,7 @@ fn url_action_of(text: &str) -> Result<UrlAction, LineError> {
         .ok_or_else(|| LineError::unknown(format!("unknown type {}", quote(text))))
 }
 
+/// `Unsupported` only for a header that frames the message, which a Loon line goes without.
 pub(crate) fn rewritable_header(name: &str) -> Result<HeaderName, LineError> {
     let name = canonical_header(name);
     if matches!(name.as_str(), "Content-Length" | "Transfer-Encoding") {
@@ -305,6 +313,7 @@ pub fn parse_body_rewrite(line: &str) -> Result<BodyRewriteDef, LineError> {
             pattern,
             conditions,
             action: BodyActionDef::Jq(expression.to_string()),
+            any_size: false,
         });
     }
     let fields = split_fields(line)?;
@@ -343,6 +352,7 @@ pub fn parse_body_rewrite(line: &str) -> Result<BodyRewriteDef, LineError> {
         pattern: checked(&fields, 1)?,
         conditions,
         action: BodyActionDef::Replace(replacements),
+        any_size: false,
     })
 }
 
@@ -373,7 +383,18 @@ fn leading_field(text: &str) -> Option<(String, &str)> {
     None
 }
 
-pub(crate) fn mime_by_extension(name: &str) -> Option<&'static str> {
+/// The content type the extension of a file's path or URL tells, whose query does not count.
+pub(crate) fn mime_of_file(data: &str) -> &'static str {
+    let url = unquote(data);
+    let name = if is_url(url) {
+        url.split(['?', '#']).next().unwrap_or_default()
+    } else {
+        data
+    };
+    mime_by_extension(name).unwrap_or("application/octet-stream")
+}
+
+fn mime_by_extension(name: &str) -> Option<&'static str> {
     let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "avif" => "image/avif",
@@ -420,10 +441,7 @@ pub fn parse_map_local(line: &str, request: bool) -> Result<MapLocalDef, LineErr
             "application/octet-stream",
         ),
         "json" => (MapLocalBody::Text, "application/json"),
-        "" | "file" => (
-            MapLocalBody::File { base64: false },
-            mime_by_extension(data).unwrap_or("application/octet-stream"),
-        ),
+        "" | "file" => (MapLocalBody::File { base64: false }, mime_of_file(data)),
         other => {
             return Err(LineError::unknown(format!(
                 "unknown data-type {}",

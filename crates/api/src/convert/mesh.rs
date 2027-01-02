@@ -1,6 +1,7 @@
 use concord_common::mesh;
 use concord_proto::types::{
-    MeshLogin, MeshLoginBy, MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
+    MeshHttps, MeshHttpsFault, MeshHttpsPermit, MeshHttpsState, MeshLogin, MeshLoginBy,
+    MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
 };
 
 fn peer(peer: mesh::MeshPeer) -> MeshPeer {
@@ -49,6 +50,39 @@ pub fn mesh_status(network: MeshNetwork, status: mesh::MeshStatus) -> MeshStatus
         own: status.own.map(peer),
         exit_node: status.exit_node,
         peers: status.peers.into_iter().map(peer).collect(),
+        https: https(status.https),
+    }
+}
+
+pub fn https_permit(permit: MeshHttpsPermit) -> mesh::HttpsPermit {
+    mesh::HttpsPermit {
+        name: permit.name,
+        to: permit.to,
+        protected: permit.protected,
+    }
+}
+
+fn https(https: mesh::MeshHttps) -> MeshHttps {
+    let (state, fault, retry_at) = match https.state {
+        mesh::MeshHttpsState::Idle => (MeshHttpsState::Idle, None, None),
+        mesh::MeshHttpsState::Issuing => (MeshHttpsState::Issuing, None, None),
+        mesh::MeshHttpsState::Ready => (MeshHttpsState::Ready, None, None),
+        mesh::MeshHttpsState::Failed { fault, retry_at } => {
+            let fault = match fault {
+                mesh::MeshHttpsFault::Unsupported => MeshHttpsFault::Unsupported,
+                mesh::MeshHttpsFault::RateLimited => MeshHttpsFault::RateLimited,
+                mesh::MeshHttpsFault::Unreachable => MeshHttpsFault::Unreachable,
+                mesh::MeshHttpsFault::Storage => MeshHttpsFault::Storage,
+            };
+            let retry_at = (retry_at != 0).then_some(retry_at);
+            (MeshHttpsState::Failed, Some(fault), retry_at)
+        }
+    };
+    MeshHttps {
+        state,
+        name: https.name,
+        fault,
+        retry_at,
     }
 }
 

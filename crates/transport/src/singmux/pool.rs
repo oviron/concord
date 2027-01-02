@@ -24,9 +24,8 @@ impl SingMuxClient {
             session.can_take_new_request() && (brutal || !session.reset_unanswered())
         };
         let (client, scope) = (self.clone(), scope.clone());
-        let dial = move |streams, resets| async move {
-            client.new_session(&scope, streams, Some(resets)).await
-        };
+        let dial =
+            move |streams, resets| async move { client.new_session(&scope, streams, resets).await };
         SessionPool::offer(&self.pool, limits, usable, dial).await
     }
 }

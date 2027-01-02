@@ -128,6 +128,7 @@ struct Inner {
     peers_for: BTreeMap<String, Value>,
     lock_answers: BTreeMap<String, Value>,
     lock_requests: Vec<(String, Value)>,
+    dns_records: Vec<Value>,
     /// What nodes sent to the URLs of ping requests: method, path and body.
     pongs: Vec<(String, String, String)>,
     /// Login links and whether each has been visited.
@@ -158,6 +159,7 @@ impl Inner {
             peers_for: BTreeMap::new(),
             lock_answers: BTreeMap::new(),
             lock_requests: Vec::new(),
+            dns_records: Vec::new(),
             pongs: Vec::new(),
             links: BTreeMap::new(),
             devices: Vec::new(),
@@ -417,6 +419,11 @@ impl State {
         answer
     }
 
+    fn set_dns(&self, body: Value) -> Response<Reply> {
+        self.inner.send_modify(|inner| inner.dns_records.push(body));
+        json_reply(&json!({}))
+    }
+
     fn tailnet_lock(&self, what: &str, body: Value) -> Response<Reply> {
         let mut answer = None;
         self.inner.send_modify(|inner| {
@@ -670,6 +677,11 @@ impl FakeControl {
     /// The Tailnet Lock requests so far, each under the end of its path.
     pub fn lock_requests(&self) -> Vec<(String, Value)> {
         self.state.inner.borrow().lock_requests.clone()
+    }
+
+    /// The records nodes asked to have published.
+    pub fn dns_records(&self) -> Vec<Value> {
+        self.state.inner.borrow().dns_records.clone()
     }
 
     pub fn pongs(&self) -> Vec<(String, String, String)> {

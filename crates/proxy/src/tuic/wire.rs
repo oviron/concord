@@ -187,7 +187,7 @@ pub(crate) async fn read_dissociate_body<R: AsyncRead + Unpin>(
 /// One relayed datagram or fragment of it, whichever version carried it.
 pub(crate) struct Incoming {
     pub(crate) assoc: u32,
-    pub(crate) part: Part<Address>,
+    pub(crate) part: Part,
 }
 
 #[cfg(feature = "server")]
@@ -569,14 +569,14 @@ mod tests {
             buf: slab,
             dropped: Arc::clone(&tuic_dropped),
         });
-        let tuic_sessions = Sessions::<Address>::default();
+        let tuic_sessions = Sessions::default();
         let (sid, _inbox) = tuic_sessions.register(|_| Some(1)).unwrap();
         let Some(decoded) = parse_datagram(Version::V5, &tuic_buf.slice(..raw.len())).unwrap()
         else {
             panic!("expected tuic packet");
         };
         drop(tuic_buf);
-        tuic_sessions.deliver(sid, decoded.part, Some);
+        tuic_sessions.deliver(sid, decoded.part);
         assert!(
             tuic_dropped.load(Ordering::Acquire),
             "pending TUIC fragment retained 64 KiB decoded backing buffer"
@@ -603,11 +603,11 @@ mod tests {
             buf: hy2_slab,
             dropped: Arc::clone(&hy2_dropped),
         });
-        let hy2_sessions = Sessions::<String>::default();
+        let hy2_sessions = Sessions::default();
         let (hsid, _hinbox) = hy2_sessions.register(|_| Some(1)).unwrap();
         let msg = crate::hysteria2::wire::parse_udp(&hy2_buf.slice(..hy2_raw.len())).unwrap();
         drop(hy2_buf);
-        hy2_sessions.deliver(hsid, msg.into_fragment(), |a| Address::parse(&a));
+        hy2_sessions.deliver(hsid, msg.into_fragment());
         assert!(
             hy2_dropped.load(Ordering::Acquire),
             "pending Hysteria2 fragment retained 64 KiB decoded backing buffer"

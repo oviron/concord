@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, ScriptNotification, Tasks};
+use concord_config::mitm::modules::ModulePermissions;
 use concord_config::mitm::{IssueKind, LineError, ScriptBodyMode, ScriptDef};
 use concord_tls::TrustStore;
 
@@ -24,7 +25,7 @@ use crate::pattern::Pattern;
 use crate::regexes::Regexes;
 #[cfg(test)]
 use crate::rules::ResourceDir;
-use crate::rules::{FileRecord, PreparedResources};
+use crate::rules::{FileRecord, PreparedResources, ScriptSource};
 use crate::view::{LineView, ScriptView, ScriptViewKind};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +87,7 @@ pub struct ScriptInvocation {
     pub path: String,
     pub kind: ScriptKind,
     pub argument: Option<serde_json::Value>,
+    pub permissions: ModulePermissions,
     pub body_mode: ScriptBodyMode,
     pub full_header: bool,
     pub request: Option<ScriptRequest>,
@@ -115,6 +117,8 @@ pub(crate) struct Grant {
     pub memory: u64,
     pub bodies: Arc<BodyPool>,
     pub trust: Arc<TrustStore>,
+    /// What to compile again when the program cannot read back what it stored.
+    pub source: Option<ScriptSource>,
 }
 
 impl ScriptInvocation {
@@ -133,6 +137,7 @@ impl ScriptInvocation {
             path: String::new(),
             kind: ScriptKind::Generic,
             argument: None,
+            permissions: ModulePermissions::default(),
             body_mode: ScriptBodyMode::Text,
             full_header: false,
             request: None,
@@ -179,11 +184,12 @@ pub trait ScriptRuntime: Send + Sync {
     ) -> Result<Arc<dyn ScriptProgram>, CompileError>;
 
     /// [Self::compile] for each name and source, in their order. A runtime may compile several
-    /// at once.
+    /// at once when `left`, where the host is short of memory, holds `memory_limit` for each.
     fn compile_all(
         &self,
         sources: &[(&str, &[u8])],
         memory_limit: usize,
+        _left: Option<u64>,
     ) -> Vec<Result<Arc<dyn ScriptProgram>, CompileError>> {
         sources
             .iter()
@@ -229,6 +235,7 @@ impl ScriptHost {
         &self,
         names: impl Iterator<Item = &'a str>,
         memory_limit: usize,
+        left: Option<u64>,
         prepared: &PreparedResources,
         newly_compiled: &mut NewPrograms,
     ) {
@@ -252,7 +259,7 @@ impl ScriptHost {
             .iter()
             .map(|(name, source, _)| (*name, source.as_ref()))
             .collect();
-        let compiled = runtime.compile_all(&sources, memory_limit);
+        let compiled = runtime.compile_all(&sources, memory_limit, left);
         newly_compiled.extend(missing.iter().map(|(_, _, key)| *key).zip(compiled));
     }
 
@@ -302,21 +309,88 @@ pub struct Script {
     pub name: String,
     pub path: String,
     pub kind: ScriptKind,
-    pattern: Option<Pattern>,
-    pub(crate) conditions: HeadConditions,
     pub requires_body: bool,
     pub body_mode: ScriptBodyMode,
     pub full_header: bool,
     pub max_size: i64,
+    pub any_size: bool,
     pub cronexp: String,
     pub(crate) cron: Option<CronSchedule>,
     pub event: String,
     pub timeout: Duration,
     pub argument: Option<serde_json::Value>,
+    pub(crate) permissions: ModulePermissions,
     pub(crate) program: Arc<dyn ScriptProgram>,
     pub(crate) key: [u8; 32],
     /// The module whose line it is; none for the profile's own.
     pub(crate) module: Option<Arc<str>>,
+}
+
+/// What a script's line holds an exchange to, kept with the rules and not with the script.
+#[derive(Debug)]
+pub(crate) struct Matching {
+    pub(crate) pattern: Option<Pattern>,
+    pub(crate) conditions: HeadConditions,
+}
+
+impl Matching {
+    pub(crate) fn new(def: &ScriptDef, regexes: &Arc<Regexes>) -> Result<Matching, LineError> {
+        let pattern = def.pattern.as_deref();
+        Ok(Matching {
+            pattern: pattern.map(|p| Pattern::new(p, regexes)).transpose()?,
+            conditions: HeadConditions::compile(&def.conditions, regexes)?,
+        })
+    }
+}
+
+/// Every script of a section, whether or not its rules are in memory.
+#[derive(Default)]
+pub(crate) struct Scripts {
+    all: Vec<Arc<Script>>,
+    rule: HashMap<Box<str>, usize>,
+    dns: HashMap<Box<str>, usize>,
+    event: HashMap<Box<str>, Vec<usize>>,
+}
+
+impl Scripts {
+    pub(crate) fn push(&mut self, script: Arc<Script>) {
+        let at = self.all.len();
+        let name = || Box::from(script.name.as_str());
+        match script.kind {
+            ScriptKind::Rule => {
+                self.rule.entry(name()).or_insert(at);
+            }
+            ScriptKind::Dns => {
+                self.dns.entry(name()).or_insert(at);
+            }
+            ScriptKind::Event => {
+                let event = Box::from(script.event.as_str());
+                self.event.entry(event).or_default().push(at);
+            }
+            ScriptKind::HttpRequest
+            | ScriptKind::HttpResponse
+            | ScriptKind::Cron
+            | ScriptKind::Generic => {}
+        }
+        self.all.push(script);
+    }
+
+    pub(crate) fn all(&self) -> &[Arc<Script>] {
+        &self.all
+    }
+
+    pub(crate) fn by_name(&self, kind: ScriptKind, name: &str) -> Option<&Arc<Script>> {
+        let named = match kind {
+            ScriptKind::Rule => &self.rule,
+            ScriptKind::Dns => &self.dns,
+            _ => return None,
+        };
+        self.all.get(*named.get(name)?)
+    }
+
+    pub(crate) fn on_event(&self, event: &str) -> &[usize] {
+        self.event.get(event).map_or(&[], Vec::as_slice)
+    }
 }
 
 impl std::fmt::Debug for Script {
@@ -337,26 +411,14 @@ impl Script {
         }
     }
 
-    pub(crate) fn pattern(&self) -> Option<&Pattern> {
-        self.pattern.as_ref()
-    }
-
     pub fn is_task(&self) -> bool {
         self.kind.is_task()
     }
 
-    pub(crate) fn matches_http(&self, url: &str, response: bool) -> bool {
-        let kind = if response {
-            ScriptKind::HttpResponse
-        } else {
-            ScriptKind::HttpRequest
-        };
-        self.kind == kind && self.pattern.as_ref().is_some_and(|p| p.is_match(url))
-    }
-
     /// `name` is the one `run_script` and `script_names` know the script by.
-    pub(crate) fn view(&self) -> LineView {
-        let (request_head, response_head) = self.conditions.sources();
+    pub(crate) fn view(&self, matching: &Matching) -> LineView {
+        let (request_head, response_head) = matching.conditions.sources();
+        let pattern = matching.pattern.as_ref();
         let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
         LineView::Script(ScriptView {
             name: self.name.clone(),
@@ -370,10 +432,7 @@ impl Script {
                 ScriptKind::Dns => ScriptViewKind::Dns,
             },
             path: self.path.clone(),
-            pattern: self
-                .pattern
-                .as_ref()
-                .map(|pattern| pattern.source().to_string()),
+            pattern: pattern.map(|pattern| pattern.source().to_string()),
             request_head,
             response_head,
             cronexp: given(&self.cronexp),
@@ -389,9 +448,10 @@ impl Script {
     /// what all bodies share; -1 takes all of it.
     pub(crate) fn body_limit(&self, limits: &Limits) -> i64 {
         match self.max_size {
+            0 if self.any_size => limits.unsized_body,
             0 => limits.max_body_size,
-            -1 => limits.script_body,
-            size => size.min(limits.script_body),
+            -1 => limits.body_buffer,
+            size => size.min(limits.body_buffer),
         }
     }
 }
@@ -400,8 +460,7 @@ impl Script {
 pub(crate) struct CheckedScript<'a> {
     def: &'a ScriptDef,
     cron: Option<CronSchedule>,
-    pattern: Option<Pattern>,
-    conditions: HeadConditions,
+    matching: Matching,
 }
 
 impl<'a> CheckedScript<'a> {
@@ -410,14 +469,10 @@ impl<'a> CheckedScript<'a> {
             ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
             _ => None,
         };
-        let pattern = def.pattern.as_deref();
-        let pattern = pattern.map(|p| Pattern::new(p, regexes)).transpose()?;
-        let conditions = HeadConditions::compile(&def.conditions, regexes)?;
         Ok(CheckedScript {
             def,
             cron,
-            pattern,
-            conditions,
+            matching: Matching::new(def, regexes)?,
         })
     }
 
@@ -434,7 +489,7 @@ impl<'a> CheckedScript<'a> {
         memory_limit: usize,
         prepared: &PreparedResources,
         newly_compiled: &mut NewPrograms,
-    ) -> Result<Script, LineError> {
+    ) -> Result<(Script, Matching), LineError> {
         let def = self.def;
         let limit = if def.kind.is_task() {
             MAX_TASK_TIMEOUT
@@ -446,25 +501,26 @@ impl<'a> CheckedScript<'a> {
         });
         let (program, key) =
             host.compile(&def.path, files, memory_limit, prepared, newly_compiled)?;
-        Ok(Script {
+        let script = Script {
             name: def.name.clone(),
             path: def.path.clone(),
             kind: def.kind,
-            pattern: self.pattern,
-            conditions: self.conditions,
             requires_body: def.requires_body,
             body_mode: def.body_mode,
             full_header: def.full_header,
             max_size: def.max_size,
+            any_size: def.any_size,
             cronexp: def.cronexp.clone(),
             cron: self.cron,
             event: def.event.clone(),
             timeout,
             argument: def.argument.clone(),
+            permissions: def.permissions,
             program,
             key,
             module: None,
-        })
+        };
+        Ok((script, self.matching))
     }
 }
 
@@ -473,7 +529,7 @@ pub(crate) fn parse_script(
     line: &str,
     resources: &Path,
     host: &ScriptHost,
-) -> Result<Script, LineError> {
+) -> Result<(Script, Matching), LineError> {
     let def = concord_config::mitm::parse_script(line)?;
     let prepared =
         PreparedResources::read_whole(&ResourceDir::from_dir(resources), "script-path", &def.path);
@@ -620,6 +676,7 @@ mod tests {
                     requires_body: true,
                     max_size: -1,
                     argument: Some(serde_json::json!({"on": true})),
+                    timeout: Duration::from_secs(20),
                     ..Want::default()
                 },
             ),
@@ -628,6 +685,7 @@ mod tests {
                 Want {
                     name: "a.js",
                     kind: ScriptKind::HttpRequest,
+                    timeout: Duration::from_secs(20),
                     ..Want::default()
                 },
             ),
@@ -666,6 +724,7 @@ mod tests {
                     name: "Loon net",
                     kind: ScriptKind::Event,
                     event: EVENT_NETWORK_CHANGED,
+                    timeout: Duration::from_secs(300),
                     ..Want::default()
                 },
             ),
@@ -675,6 +734,7 @@ mod tests {
                     name: "a.js",
                     kind: ScriptKind::Event,
                     event: EVENT_ENGINE_STARTED,
+                    timeout: Duration::from_secs(300),
                     ..Want::default()
                 },
             ),
@@ -692,12 +752,13 @@ mod tests {
                 Want {
                     name: "Node info",
                     kind: ScriptKind::Generic,
+                    timeout: Duration::from_secs(300),
                     ..Want::default()
                 },
             ),
         ];
         for (line, want) in cases {
-            let got =
+            let (got, _) =
                 parse_script(line, &resources, &host).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(
                 (
@@ -726,13 +787,14 @@ mod tests {
             assert_eq!(got.argument, want.argument, "{line}");
             assert_eq!(got.path, "a.js");
         }
-        let req = parse_script(
+        let (_, matching) = parse_script(
             r"Req = type=http-request,pattern=^https://a\.test/\d{1,3},script-path=a.js",
             &resources,
             &host,
         )
         .unwrap();
-        assert!(req.matches_http("https://a.test/12", false));
+        let pattern = matching.pattern.unwrap();
+        assert!(pattern.is_match("https://a.test/12"));
     }
 
     #[test]
@@ -741,40 +803,45 @@ mod tests {
         let limits = Limits {
             max_body_size: 4 << 20,
             body_buffer: 32 << 20,
-            script_body: 32 << 20,
+            unsized_body: 16 << 20,
             ..Limits::defaults()
         };
         let limit = |size: &str| {
             let line =
                 format!("S = type=http-response,pattern=a,requires-body=1,{size}script-path=a.js");
-            parse_script(&line, &resources, &host)
-                .unwrap()
-                .body_limit(&limits)
+            let (mut script, _) = parse_script(&line, &resources, &host).unwrap();
+            let sized = script.body_limit(&limits);
+            script.any_size = true;
+            (sized, script.body_limit(&limits))
         };
-        assert_eq!(limit(""), 4 << 20);
-        assert_eq!(limit("max-size=1024,"), 1024);
-        assert_eq!(limit("max-size=20000000,"), 20_000_000);
-        assert_eq!(limit("max-size=99999999,"), 32 << 20);
-        assert_eq!(limit("max-size=-1,"), 32 << 20);
+        assert_eq!(limit(""), (4 << 20, 16 << 20));
+        for (size, most) in [
+            ("max-size=1024,", 1024),
+            ("max-size=20000000,", 20_000_000),
+            ("max-size=99999999,", 32 << 20),
+            ("max-size=-1,", 32 << 20),
+        ] {
+            assert_eq!(limit(size), (most, most), "{size}");
+        }
     }
 
     #[test]
     fn script_lines_read_head_conditions() {
         let (_home, resources, host) = setup();
-        let script = parse_script(
+        let (_, matching) = parse_script(
             r#"Sample = type=http-response,pattern=^https://a\.test/,request-head="^(?=POST )",response-head=" 200\r\n",script-path=a.js"#,
             &resources,
             &host,
         )
         .unwrap();
-        assert!(script.conditions.request.is_some() && script.conditions.response.is_some());
-        let plain = parse_script(
+        assert!(matching.conditions.request.is_some() && matching.conditions.response.is_some());
+        let (_, plain) = parse_script(
             r"Sample = type=http-response,pattern=^https://a\.test/,script-path=a.js",
             &resources,
             &host,
         )
         .unwrap();
-        assert!(plain.conditions.request.is_none() && plain.conditions.response.is_none());
+        assert!(plain.conditions.is_empty());
     }
 
     #[test]

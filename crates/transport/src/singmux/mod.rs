@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use concord_common::linger::until_closed;
 use concord_common::resets::Ticket;
+use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, IdleConnections, Tasks};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -147,28 +148,7 @@ impl SingMuxClient {
         destination: &Address,
         scope: &crate::DialScope,
     ) -> io::Result<BoxStream> {
-        let (stream, keep) = self.open_stream(scope).await?;
-        Ok(Box::new(client_stream_with_guard(
-            stream,
-            MuxStreamKind::Tcp,
-            destination,
-            Some(keep),
-        )?))
-    }
-
-    /// A UDP flow to one fixed destination: each packet is a 2-byte length and its payload.
-    pub async fn connect_udp(
-        self: &Arc<Self>,
-        destination: &Address,
-        scope: &crate::DialScope,
-    ) -> io::Result<BoxStream> {
-        let (stream, keep) = self.open_stream(scope).await?;
-        Ok(Box::new(client_stream_with_guard(
-            stream,
-            MuxStreamKind::Udp,
-            destination,
-            Some(keep),
-        )?))
+        self.request(MuxStreamKind::Tcp, destination, scope).await
     }
 
     /// A UDP socket whose every packet is a SOCKS address, a 2-byte length and its payload.
@@ -177,14 +157,20 @@ impl SingMuxClient {
         first: Option<&Address>,
         scope: &crate::DialScope,
     ) -> io::Result<BoxStream> {
-        let (stream, keep) = self.open_stream(scope).await?;
         let destination = first.cloned().unwrap_or_else(mux_destination);
-        Ok(Box::new(client_stream_with_guard(
-            stream,
-            MuxStreamKind::UdpAddr,
-            &destination,
-            Some(keep),
-        )?))
+        self.request(MuxStreamKind::UdpAddr, &destination, scope)
+            .await
+    }
+
+    pub async fn request(
+        self: &Arc<Self>,
+        kind: MuxStreamKind,
+        destination: &Address,
+        scope: &crate::DialScope,
+    ) -> io::Result<BoxStream> {
+        let (stream, keep) = self.open_stream(scope).await?;
+        let stream = client_stream_with_guard(stream, kind, destination, Some(keep))?;
+        Ok(Box::new(stream))
     }
 
     /// Closes every pooled session and cancels every dial under way, whose callers dial anew
@@ -203,7 +189,8 @@ impl SingMuxClient {
         scope: &crate::DialScope,
     ) -> io::Result<(BoxStream, Arc<dyn MuxSession>)> {
         if scope.is_barred() {
-            let dial = self.new_session(scope, Arc::default(), None);
+            let resets = lock(&self.pool).resets.ticket();
+            let dial = self.new_session(scope, Arc::default(), resets);
             let session = tokio::time::timeout(TCP_TIMEOUT, dial)
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -236,8 +223,9 @@ impl SingMuxClient {
         &self,
         scope: &crate::DialScope,
         reserved: Arc<AtomicUsize>,
-        resets: Option<Ticket>,
+        resets: Ticket,
     ) -> io::Result<Arc<dyn MuxSession>> {
+        let resets = Some(resets);
         let conn = scope.scoped((self.dial)(mux_destination())).await?;
         let conn = until_closed(conn, &self.tasks, resets.clone());
         let request = encode_request(self.opts.protocol.id(), self.opts.padding);

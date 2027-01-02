@@ -329,7 +329,7 @@ mod tests {
             assert!(!cache.entries.contains_key(&key));
             (cache.entries.clone(), cache.order.clone())
         };
-        let states = rig.out.node_states(Some(&["outer".into(), "lb".into()]));
+        let states = rig.out.node_states(Some(&["outer".into(), "lb".into()]), 1);
         assert_eq!(states.len(), 2);
         assert!(states.iter().all(|s| s.udp));
         let cache = lock(cache);

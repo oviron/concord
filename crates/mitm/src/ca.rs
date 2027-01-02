@@ -562,15 +562,13 @@ pub struct Authority {
 
 impl Authority {
     pub fn new(home: Arc<HomeDir>) -> Authority {
-        let leave = CancellationToken::new();
         Authority {
             home,
             state: ArcSwap::from_pointee(AuthorityState {
                 ca: CaState::Unread,
                 host: None,
                 section: Section::Off,
-                leave: leave.clone(),
-                pinned: leave.child_token(),
+                leave: CancellationToken::new(),
             }),
             state_lock: Mutex::new(0),
             cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
@@ -769,13 +767,12 @@ impl Authority {
     /// before the next state can be read.
     fn publish_locked(&self, ca: CaState, section: Section, host: Option<Arc<str>>) {
         let previous = self.state.load_full();
-        let (leave, pinned) = previous.leaves(ca.ready(), &section, host.as_deref());
+        let leave = previous.next_leave(ca.ready(), &section, host.as_deref());
         self.state.store(Arc::new(AuthorityState {
             ca,
             host,
             section,
             leave,
-            pinned,
         }));
     }
 }
@@ -828,6 +825,8 @@ mod tests {
         assert!(!unread(&authority), "the read was dropped as stale");
         assert!(authority.authorize(&Section::Open).is_none());
         authority.put_in_force(None, Some(Section::Open), None);
+        assert!(authority.authorize(&Section::Open).is_none());
+        authority.set_host(HostPin::new(None));
         assert!(authority.authorize(&Section::Open).is_some());
     }
 

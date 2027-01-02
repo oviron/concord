@@ -76,6 +76,8 @@ const EJECT_DECAY: Duration = Duration::from_secs(10);
 const RTT_ALPHA: f32 = 1.0 / 8.0;
 const RTT_BETA: f32 = 1.0 / 4.0;
 const T_FAIL_GAIN: f64 = 1.0 / 8.0;
+/// In milliseconds. Added to any score of `2^-11` or more, less than this is lost in rounding.
+const PENALTY_MIN: f64 = f64::EPSILON / 4096.0;
 const SITE_PROBLEM_NODES: usize = 3;
 const ESCALATION_SITES: usize = 2;
 const TRIAL_MISSES: u8 = 2;

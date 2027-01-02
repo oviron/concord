@@ -1,16 +1,15 @@
 pub use concord_config::mitm::module::{
-    ArgumentDef, ArgumentKind, DomainEntry, IgnoreReason, InlineRule, ListEdit, ModuleFormat,
-    ModuleMeta, ModuleOff, ModuleRule, NetworkDef, Policy, ProviderKind, ResourceDef, ResourceKind,
-    RuleSetDef, RuleSetSource,
+    DomainEntry, IgnoreReason, ModuleFormat, ModuleMeta, ModuleOff, ModuleRule, NetworkDef, Policy,
+    ResourceKind, RuleSetDef, RuleSetSource,
 };
 pub use concord_config::mitm::modules::{ModuleProblem, RefusedRule};
 pub use concord_mitm::{
     Action, AnsweredBy, App, Body, BodyPart, BodyReplacementView, BodyRewriteView, CertificateInfo,
     ContentKind, Exchange, ExchangeFilter, ExchangeList, ExchangeQuery, ExchangeSummary,
-    HeaderAction, HeaderRewriteView, HeaderView, HostEntryView, HostsView, IgnoredView, Issue,
-    LineEntry, LineView, MapLocalView, ModuleView, Phase, QueryAnswer, RouteNote, RuleView,
-    ScriptOutput, ScriptView, ScriptViewKind, SourceEntryView, SourcesView, StatusClass,
-    UrlRewriteView, Validation,
+    HeaderAction, HeaderRewriteView, HeaderView, HostEntryView, HostsView, Issue, LineEntry,
+    LineView, MapLocalView, ModuleView, Phase, QueryAnswer, RouteNote, RuleView, ScriptOutput,
+    ScriptView, ScriptViewKind, SourceEntryView, SourcesView, StatusClass, UrlRewriteView,
+    Validation,
 };
 
 pub use crate::engine::{

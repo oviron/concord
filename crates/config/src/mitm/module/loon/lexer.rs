@@ -1,5 +1,7 @@
 //! Tokens of Loon's new Rewrite and Script syntax (Rewrite/rewrite_v2, Script/script_v2).
 
+use serde_json::Value;
+
 use crate::mitm::module::Unreadable;
 
 /// A piece of a double-quoted string: text as written, escapes read, or a `${...}` to fill.
@@ -25,6 +27,8 @@ pub(super) enum Token {
     Symbol(&'static str),
     /// `{${a}, ${b}}`: the arguments a script gets as an object, by name.
     Object(Vec<String>),
+    /// A JSON object, taken as written: Loon documents no variables inside one.
+    Json(Value),
 }
 
 const SYMBOLS: [&str; 11] = ["==", "~=", "&&", "||", "(", ")", ",", "[", "]", "|", "="];
@@ -186,6 +190,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn object(&mut self) -> Result<Token, Unreadable> {
+        let body = self.rest().get(1..).unwrap_or_default();
+        if !body.trim_start_matches([' ', '\t']).starts_with("${") {
+            return self.json();
+        }
         self.at += 1;
         let mut names = Vec::new();
         loop {
@@ -204,6 +212,16 @@ impl<'a> Lexer<'a> {
                 _ => return Err("unclosed object argument".into()),
             }
         }
+    }
+
+    fn json(&mut self) -> Result<Token, Unreadable> {
+        let mut values = serde_json::Deserializer::from_str(self.rest()).into_iter::<Value>();
+        let value = values
+            .next()
+            .ok_or("expected a JSON object")?
+            .map_err(|err| format!("invalid JSON object: {err}"))?;
+        self.at += values.byte_offset();
+        Ok(Token::Json(value))
     }
 
     fn skip_spaces(&mut self) {
@@ -293,7 +311,6 @@ mod tests {
             ]
         );
         assert!(lex(r#"a "unclosed"#).is_err());
-        assert!(lex("f({})").is_err());
         assert_eq!(
             lex(r#""""#).unwrap(),
             [Token::Template(vec![Part::Text(String::new())])]

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use concord_common::pressure::MemoryPressure;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -40,8 +39,7 @@ pub(super) async fn run_loop(args: RunArgs) {
         let Some((connections, outcome)) = pressure.with_watchdog_action(&args.stop, |levels| {
             let connections = args.host.table.len();
             let outcome = core.tick(Instant::now(), sample, connections);
-            pressure.write_watchdog_locked(levels, outcome.pressure);
-            args.host.apply_outcome(outcome);
+            args.host.apply_outcome(levels, outcome);
             (connections, outcome)
         }) else {
             wait = MIN_INTERVAL;
@@ -71,21 +69,20 @@ fn log_tick(policy: ActivePolicy, sample: MemorySample, connections: usize, outc
             closed_connections = connections,
             "[OOM] memory watchdog triggered; closed connections and released caches"
         ),
-        None if outcome.prev_pressure != outcome.pressure => match outcome.pressure {
-            MemoryPressure::Warning => tracing::warn!(
-                usage = ?sample.usage,
-                available = ?sample.available,
-                ?limit,
-                connections,
-                "[OOM] memory pressure armed; shedding shared pools"
-            ),
-            MemoryPressure::None => tracing::info!(
-                usage = ?sample.usage,
-                available = ?sample.available,
-                "[OOM] memory pressure eased"
-            ),
-            MemoryPressure::Critical => {}
-        },
+        None if outcome.pressure > outcome.prev_pressure => tracing::warn!(
+            level = ?outcome.pressure,
+            usage = ?sample.usage,
+            available = ?sample.available,
+            ?limit,
+            connections,
+            "[OOM] memory pressure rose"
+        ),
+        None if outcome.pressure < outcome.prev_pressure => tracing::info!(
+            level = ?outcome.pressure,
+            usage = ?sample.usage,
+            available = ?sample.available,
+            "[OOM] memory pressure eased"
+        ),
         None => {}
     }
 }

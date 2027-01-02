@@ -18,6 +18,9 @@ pub(crate) struct DnsConfig {
     pub(crate) extra_records: Vec<DnsRecord>,
     #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) exit_node_filtered_set: Vec<String>,
+    /// The names the control server helps this node prove to a certificate authority.
+    #[serde(deserialize_with = "nullable::or_default")]
+    pub(crate) cert_domains: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]

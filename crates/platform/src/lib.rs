@@ -16,7 +16,7 @@ mod limits;
 mod listen;
 mod mem;
 pub mod mmap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod msg_x;
 mod native;
 mod netinfo;
@@ -38,7 +38,7 @@ mod tproxy_udp;
 mod transparent;
 mod udp_batch;
 mod udpbuf;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod utun;
 mod watch;
 
@@ -100,8 +100,11 @@ pub use tproxy_udp::{TproxyDatagram, bind_foreign_udp, prepare_tproxy_udp, recv_
 pub use transparent::{make_transparent, original_dst};
 pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::{UDP_BUFFER, grow_udp_buffers};
-#[cfg(target_os = "macos")]
-pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch, utun_tune};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use utun::{
+    UTUN_BATCH, UTUN_BATCH_FRAME, UtunInterface, utun_index, utun_interface, utun_netif,
+    utun_recv_batch, utun_send_batch, utun_tune,
+};
 pub use watch::FileWatch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

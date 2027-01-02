@@ -37,7 +37,7 @@ impl TunnelNet {
         version: IpVersion,
         congestion: Congestion,
     ) -> Self {
-        let dns = (!servers.is_empty()).then(|| RemoteDns::new(servers.to_vec(), stack.has_ipv6()));
+        let dns = (!servers.is_empty()).then(|| RemoteDns::new(servers.to_vec()));
         TunnelNet {
             stack,
             dns,

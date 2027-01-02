@@ -654,7 +654,11 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
         let conn = conn(&mut this.lent)?;
-        Pin::new(&mut conn.io).poll_flush(cx)
+        ready!(Pin::new(&mut conn.io).poll_flush(cx))?;
+        if let FlowWrite::Idle { scratch, .. } = &mut this.write {
+            *scratch = Vec::new();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

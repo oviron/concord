@@ -1,6 +1,7 @@
 //! The control server's client. One task owns the login, the keys, the state on disk and the
 //! network map; the others read what it publishes.
 
+mod cert;
 mod connect;
 mod feed;
 mod keys;
@@ -25,6 +26,8 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use ts_keys::MachineKeyPair;
 
+use self::cert::CertTask;
+pub use self::cert::{Certificate, HttpsAccess, Served};
 use self::connect::{ControlUrl, Session};
 use self::feed::{Backoff, Fed, Feed};
 use self::map::Tailnet;
@@ -56,6 +59,7 @@ pub(crate) struct Control {
     /// Whether the server would hear of a new home relay.
     pub(crate) polling: watch::Sender<bool>,
     pub(crate) doh: Arc<Connections>,
+    pub(crate) certificate: watch::Sender<Certificate>,
     /// For blocking work on the state files, which outlives every token.
     pub(crate) tasks: Tasks,
 }
@@ -77,6 +81,8 @@ pub(crate) async fn run(
     };
     let result = match result {
         Ok(Some(mut open)) => {
+            let certs = CertTask::new(&actor.control, open.reach.clone());
+            actor.connections.spawn(certs.run(leave.clone()));
             let result = tokio::select! {
                 biased;
                 () = leave.cancelled() => Ok(()),

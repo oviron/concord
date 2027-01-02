@@ -13,7 +13,7 @@ doctest = false
 
 [features]
 # The fake control server, relay and environment, for the tests of a crate that runs a node.
-testing = ["dep:rcgen", "dep:ruzstd", "dep:ts_noise", "tokio-util/codec", "tokio-util/io"]
+testing = ["dep:ruzstd", "dep:ts_noise", "tokio-util/codec", "tokio-util/io"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["hyper", "io", "zstd"] }
@@ -35,9 +35,11 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+instant-acme = { workspace = true }
 quick-xml = { workspace = true }
 rand = { workspace = true }
-rcgen = { workspace = true, optional = true }
+rcgen = { workspace = true }
+rustls-pki-types = { workspace = true }
 ruzstd = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -54,9 +56,9 @@ ts_noise = { workspace = true, optional = true }
 ts_packet = { workspace = true }
 ts_tunnel = { workspace = true }
 url = { workspace = true }
+x509-parser = { workspace = true }
 
 [dev-dependencies]
-rcgen = { workspace = true }
 ruzstd = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

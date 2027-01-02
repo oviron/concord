@@ -255,7 +255,7 @@ impl Netcheck {
             let Some(region) = map.regions.get(&id) else {
                 continue;
             };
-            if region.no_measure_no_home || !can_serve(region) {
+            if !region.can_be_home() {
                 continue;
             }
             if previous == Some(id) {
@@ -336,8 +336,9 @@ impl Run {
         if self.report.udp {
             return true;
         }
-        let waiting: Vec<RegionId> = measurable(&self.start.map)
-            .filter(|(id, region)| can_serve(region) && !self.report.latency.contains_key(*id))
+        let regions = self.start.map.regions.iter();
+        let waiting: Vec<RegionId> = regions
+            .filter(|(id, region)| region.can_be_home() && !self.report.latency.contains_key(*id))
             .map(|(id, _)| *id)
             .collect();
         out.extend(waiting.iter().copied().map(Output::Https));
@@ -475,10 +476,6 @@ fn scored(latency: Duration, score: f64) -> Duration {
     }
 }
 
-fn can_serve(region: &Region) -> bool {
-    region.nodes.iter().any(|node| !node.stun_only)
-}
-
 fn measurable(map: &RelayMap) -> impl Iterator<Item = (&RegionId, &Region)> {
     map.regions
         .iter()
@@ -577,6 +574,7 @@ mod tests {
             stun_port: Some(STUN_PORT),
             stun_only: false,
             port: 443,
+            insecure: false,
         }
     }
 

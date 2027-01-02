@@ -142,7 +142,7 @@ pub(crate) fn build(
     let config = Config::new(opts, egress.clone(), ctx)?;
     Ok(Arc::new(Masque {
         info: egress.info(def, &opts.server, opts.port),
-        l4_dns: RemoteDns::new(config.dns.clone(), true),
+        l4_dns: RemoteDns::new(config.dns.clone()),
         egress,
         config,
         ip: SessionSlot::default(),

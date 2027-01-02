@@ -263,11 +263,11 @@ mod tests {
 
     use super::QueryAnswer;
     use crate::capture::{Cap, CaptureStore};
-    use crate::limits::{Limits, Pressure};
+    use crate::limits::Limits;
     use crate::script::HeaderList;
 
     fn store() -> Arc<CaptureStore> {
-        let store = CaptureStore::new(Arc::new(Pressure::default()));
+        let store = CaptureStore::new();
         store.set_capture(true);
         store
     }

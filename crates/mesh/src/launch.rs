@@ -32,20 +32,24 @@ pub(super) enum ManagedNode {
 
 /// No call waits, so each is made under the node's gate.
 impl ManagedNode {
-    fn attach_for(&self, epoch: IdentityEpoch) {
+    fn tailnet(&self) -> Option<(&TailnetNode, &Arc<NodeEnv>)> {
         match self {
-            Self::Tailnet(node, _) => node.attach_for(epoch),
+            Self::Tailnet(node, env) => Some((node, env)),
             #[cfg(any(test, feature = "test-support"))]
-            Self::Test(_) => {}
+            Self::Test(_) => None,
+        }
+    }
+
+    fn attach_for(&self, epoch: IdentityEpoch) {
+        if let Some((node, _)) = self.tailnet() {
+            node.attach_for(epoch);
         }
     }
 
     /// Puts the node's own connections to the tailnet on `tunnel`.
     pub(super) fn carry_on(&self, tunnel: &Arc<Tunnel>) {
-        match self {
-            Self::Tailnet(_, env) => env.carry_on(tunnel),
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Test(_) => {}
+        if let Some((_, env)) = self.tailnet() {
+            env.carry_on(tunnel);
         }
     }
 

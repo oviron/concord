@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::rules::HttpScript;
 use crate::rules::testkit::parse_url_rewrite;
-use crate::script::Script;
+use crate::script::{Matching, Script, Scripts};
 
 const PATTERNS: [&str; 17] = [
     r"^http:\/\/launch\.cloud\.a\.test\/Article\/LaunchLogo",
@@ -374,7 +375,7 @@ fn unicode_case_folding_and_regex_set_match_linear_oracle() {
     }
 }
 
-fn scripts(lines: &[&str]) -> Vec<Arc<Script>> {
+fn scripts(lines: &[&str]) -> Vec<(Arc<Script>, Matching)> {
     use crate::script::testkit::{host_with, sync_program};
     use crate::script::{CheckedScript, ScriptResult};
     let dir = tempfile::tempdir().unwrap();
@@ -389,39 +390,42 @@ fn scripts(lines: &[&str]) -> Vec<Arc<Script>> {
             crate::rules::PreparedResources::read_whole(&resources, "script-path", &def.path);
         let checked = CheckedScript::new(&def, &Default::default()).unwrap();
         let (mut fresh, mut read) = (Vec::new(), Default::default());
-        let script = checked.compile(&host, &mut fresh, 0, &prepared, &mut read);
-        Arc::new(script.unwrap())
+        let compiled = checked.compile(&host, &mut fresh, 0, &prepared, &mut read);
+        let (script, matching) = compiled.unwrap();
+        (Arc::new(script), matching)
     };
     lines.iter().map(compile).collect()
 }
 
 #[test]
 fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
-    let rules = Rules {
-        scripts: scripts(&[
-            r#"c1 = type=cron,cronexp="0 8 * * *",script-path=a.js"#,
-            r"e1 = type=event,event-name=network-changed,script-path=a.js",
-            r"dup = type=rule,script-path=a.js,argument=first",
-            r"dup = type=rule,script-path=a.js,argument=second",
-            r"g1 = type=generic,script-path=a.js",
-            r"e2 = type=event,event-name=network-changed,script-path=a.js",
-        ]),
-        ..Rules::default()
-    };
+    let listed = scripts(&[
+        r#"c1 = type=cron,cronexp="0 8 * * *",script-path=a.js"#,
+        r"e1 = type=event,event-name=network-changed,script-path=a.js",
+        r"dup = type=rule,script-path=a.js,argument=first",
+        r"dup = type=rule,script-path=a.js,argument=second",
+        r"g1 = type=generic,script-path=a.js",
+        r"e2 = type=event,event-name=network-changed,script-path=a.js",
+    ]);
+    let (mut table, mut rules) = (Scripts::default(), Rules::default());
+    for (script, matching) in listed {
+        rules.scripts.extend(HttpScript::new(&script, matching));
+        table.push(script);
+    }
     rules.index();
 
     let scan = rules.scan_request("https://example.com/anything");
     assert!(scan.scripts.is_empty());
     let plan = rules.prepare_response("https://example.com/anything");
     assert!(plan.scripts.is_empty());
-    let found = rules.script_by_name(ScriptKind::Rule, "dup").unwrap();
+    let found = table.by_name(ScriptKind::Rule, "dup").unwrap();
     assert_eq!(
         found.argument.as_ref().and_then(|v| v.as_str()),
         Some("first"),
         "duplicate hook names must pick the first definition"
     );
-    assert_eq!(rules.event_scripts("network-changed"), &[1, 5]);
-    assert!(rules.event_scripts("engine-started").is_empty());
+    assert_eq!(table.on_event("network-changed"), &[1, 5]);
+    assert!(table.on_event("engine-started").is_empty());
 }
 
 #[test]
@@ -432,8 +436,9 @@ fn a_response_plan_counts_every_script_that_may_run() {
             .map(|line| format!(r"s = type=http-response,pattern=^https://a\.test/,{line}"))
             .collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let made = scripts(&lines).into_iter();
         let rules = Rules {
-            scripts: scripts(&lines),
+            scripts: made.filter_map(|(s, m)| HttpScript::new(&s, m)).collect(),
             ..Rules::default()
         };
         rules.response_plan_rewrites_body(&rules.prepare_response("https://a.test/x"))

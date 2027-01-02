@@ -541,8 +541,14 @@ impl AsyncUdpSocket for WrappedSocket {
                 Self::send_raw(&*socket, transmit, to, &scratch, None)
             }
             Obfs::Gecko(gecko) => {
+                let mut scratch = lock(&self.scratch);
+                scratch.clear();
+                if lock(gecko).seal_whole(transmit.contents, &mut scratch) {
+                    return Self::send_raw(&*socket, transmit, to, &scratch, None);
+                }
+                drop(scratch);
                 let mut datagrams = Vec::new();
-                lock(gecko).seal(transmit.contents, &mut datagrams);
+                lock(gecko).seal_fragments(transmit.contents, &mut datagrams);
                 for (index, datagram) in datagrams.iter().enumerate() {
                     match Self::send_raw(&*socket, transmit, to, datagram, None) {
                         Ok(()) => {}
@@ -1386,9 +1392,7 @@ mod tests {
                     match seal(index) {
                         Some(seal) => seal.seal(payload, &mut sealed),
                         None => {
-                            let mut datagrams = Vec::new();
-                            gecko().seal(payload, &mut datagrams);
-                            sealed = datagrams.concat();
+                            assert!(gecko().seal_whole(payload, &mut sealed));
                         }
                     }
                     stride = stride.max(sealed.len());

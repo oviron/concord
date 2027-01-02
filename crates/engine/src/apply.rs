@@ -254,6 +254,8 @@ pub(crate) struct Applied {
     pub ntp: NtpConfig,
     pub tun: TunConfig,
     pub tun_inet4: Option<Prefix>,
+    /// Read once per config, as mihomo's `parseIPV6`: a change of the network does not move it.
+    pub host_ipv6: bool,
     pub dns_listen: String,
     pub dns_listen_mark: u32,
     pub store_fake_ip: bool,
@@ -446,7 +448,8 @@ fn rule_providers_of(
             env.route.clone(),
         )?
         .with_etag_support(profile.general.etag_support)
-        .with_geodata_mode(profile.general.geodata_mode),
+        .with_geodata_mode(profile.general.geodata_mode)
+        .with_reclaimed_memory(env.host.resources.reclaims_memory),
     );
     crate::tun::redirect::RouteSets::of(&profile.tun, Some(&rule_providers))?;
     crate::tun::redirect::admit(&profile.tun, profile.general.routing_mark)?;
@@ -535,6 +538,7 @@ pub(crate) async fn build(
         inbounds,
         inbound_tls: None,
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
+        host_ipv6: crate::tun::host_has_ipv6(&concord_platform::interface_addrs()),
         dns_listen: if profile.dns.enable {
             profile.dns.listen.clone()
         } else {

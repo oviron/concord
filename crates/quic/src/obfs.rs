@@ -273,17 +273,19 @@ impl Gecko {
         }
     }
 
-    /// Appends the datagrams that carry `packet`, each one sealed.
-    pub(crate) fn seal(&mut self, packet: &[u8], out: &mut Vec<Vec<u8>>) {
-        if packet
+    /// Appends `packet` sealed whole to `out` and returns true, unless it goes in fragments.
+    pub(crate) fn seal_whole(&self, packet: &[u8], out: &mut Vec<u8>) -> bool {
+        let whole = packet
             .first()
-            .is_none_or(|first| first & FRAGMENT_FLAG == 0)
-        {
-            let mut datagram = Vec::with_capacity(packet.len() + SALT_LEN);
-            self.salamander.seal(packet, &mut datagram);
-            out.push(datagram);
-            return;
+            .is_none_or(|first| first & FRAGMENT_FLAG == 0);
+        if whole {
+            self.salamander.seal(packet, out);
         }
+        whole
+    }
+
+    /// Appends the datagrams that carry the fragments of `packet`, each one sealed.
+    pub(crate) fn seal_fragments(&mut self, packet: &[u8], out: &mut Vec<Vec<u8>>) {
         let mut rng = rand::rng();
         let chunks = rng.random_range(GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS);
         let size = packet.len() / chunks;
@@ -529,10 +531,8 @@ mod tests {
     #[test]
     fn gecko_passes_short_header_packets_whole() {
         let mut gecko = gecko_with(b"pw", 0, 0);
-        let mut datagrams = Vec::new();
-        gecko.seal(&[0x41, 1, 2, 3], &mut datagrams);
-        assert_eq!(datagrams.len(), 1);
-        let mut datagram = datagrams.remove(0);
+        let mut datagram = Vec::new();
+        assert!(gecko.seal_whole(&[0x41, 1, 2, 3], &mut datagram));
         let Opened::Whole(len) = open_gecko(&mut gecko, &mut datagram) else {
             panic!("expected a whole packet");
         };
@@ -546,7 +546,8 @@ mod tests {
             .chain((0..1100u32).map(|i| (i % 251) as u8))
             .collect();
         let mut datagrams = Vec::new();
-        gecko.seal(&packet, &mut datagrams);
+        assert!(!gecko.seal_whole(&packet, &mut Vec::new()));
+        gecko.seal_fragments(&packet, &mut datagrams);
         assert!((2..=8).contains(&datagrams.len()));
         assert!(
             datagrams

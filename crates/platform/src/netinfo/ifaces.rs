@@ -95,6 +95,7 @@ pub fn subnets() -> Vec<Subnet> {
                 name: name.to_string_lossy().into_owned(),
                 addr,
                 prefix,
+                lan: super::tables::on_lan(flags),
             });
         }
     });

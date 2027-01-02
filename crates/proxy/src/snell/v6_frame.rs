@@ -5,7 +5,6 @@ use std::time::SystemTime;
 
 use aws_lc_rs::aead::AES_128_GCM;
 use bytes::{Buf, BytesMut};
-use concord_common::stream_buffer::BufferRequirements;
 
 use super::codec::{Decode, Encode};
 use super::frame::Aead;
@@ -209,6 +208,8 @@ impl Encrypted {
 }
 
 impl Encode for Sealer {
+    const MTU: usize = 0;
+
     fn seal_stream(&mut self, out: &mut Vec<u8>, mut data: &[u8]) -> io::Result<()> {
         let now = unix_secs(SystemTime::now());
         while !data.is_empty() {
@@ -225,9 +226,6 @@ impl Encode for Sealer {
     }
     fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         self.seal_chunk(out, &[])
-    }
-    fn write_requirements(&self) -> BufferRequirements {
-        BufferRequirements::default()
     }
 }
 

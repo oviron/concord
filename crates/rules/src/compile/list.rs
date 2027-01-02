@@ -23,11 +23,7 @@ enum Class {
 
 fn class_of(def: &RuleDef) -> Class {
     match &def.cond {
-        Cond::Domain(_)
-        | Cond::DomainSuffix(_)
-        | Cond::DomainKeyword(_)
-        | Cond::DomainWildcard(_)
-        | Cond::DomainRegex(_) => Class::Domain(def.extended),
+        cond if cond.is_domain() => Class::Domain(def.extended),
         Cond::IpCidr(_) | Cond::IpCidr6(_) | Cond::SrcIpCidr(_) => {
             let src = def.src || matches!(def.cond, Cond::SrcIpCidr(_));
             Class::Ip {
@@ -57,7 +53,7 @@ struct OpenRun<D> {
 impl<D: Borrow<RuleDef>> OpenRun<D> {
     fn new(class: Class, start: usize, cx: &mut Cx<'_>) -> Self {
         if class == Class::Url {
-            cx.http = true;
+            cx.reads.http = true;
         }
         OpenRun {
             class,
@@ -231,10 +227,17 @@ impl ListBuilder {
 pub(super) fn compile_list<D: Borrow<RuleDef>>(
     cx: &mut Cx<'_>,
     defs: impl Iterator<Item = Result<D, CompileError>>,
+    of_modules: usize,
 ) -> Result<Prog, CompileError> {
     let mut list = ListCompiler::new(cx);
-    for def in defs {
-        list.push(cx, def?)?;
+    for (index, def) in defs.enumerate() {
+        let def = def?;
+        if index < of_modules {
+            cx.modules_match_names |= cx.matches_names(&def.borrow().cond);
+        } else if index == of_modules && cx.modules_match_names {
+            list.end_modules(cx)?;
+        }
+        list.push(cx, def)?;
     }
     list.finish(cx)
 }
@@ -284,8 +287,8 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         };
         let mut node = None;
         if class == Class::Other && !cx.is_program() {
-            let http = cx.http;
-            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.http = http)?);
+            let reads = cx.reads;
+            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.reads = reads)?);
         }
         self.list
             .table
@@ -313,6 +316,16 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
                 .get_or_insert_with(|| OpenRun::new(class, index, cx))
                 .add(def, self.merge_min, section, &self.list.table)?;
         }
+        Ok(())
+    }
+
+    fn end_modules(&mut self, cx: &mut Cx<'_>) -> Result<(), CompileError> {
+        if let Some(run) = self.open.take() {
+            self.list
+                .close(cx, run, self.merge_min, self.section.as_ref())?;
+        }
+        let next = self.list.table.len() as u32;
+        self.list.ops.push(Op::ModulesEnd(next));
         Ok(())
     }
 

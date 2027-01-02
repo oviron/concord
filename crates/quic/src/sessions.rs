@@ -37,58 +37,46 @@ impl Default for SessionLimits {
 }
 
 /// Heap bytes owned by a stored fragment destination address.
-pub trait AddrCost {
-    fn heap_bytes(&self) -> usize;
-}
-
-impl AddrCost for Address {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Address::Domain(host, _) if host.is_heap_allocated() => host.capacity(),
-            Address::Domain(..) | Address::Socket(_) => 0,
-        }
-    }
-}
-
-impl AddrCost for String {
-    fn heap_bytes(&self) -> usize {
-        self.capacity()
+fn heap_bytes(addr: &Address) -> usize {
+    match addr {
+        Address::Domain(host, _) if host.is_heap_allocated() => host.capacity(),
+        Address::Domain(..) | Address::Socket(_) => 0,
     }
 }
 
 /// `addr` counts only on the first piece of a datagram.
-pub struct Fragment<A> {
+pub struct Fragment {
     pub packet: u16,
     pub index: u8,
     pub total: u8,
-    pub addr: Option<A>,
+    pub addr: Option<Address>,
     pub data: Bytes,
 }
 
-struct Pending<A> {
+struct Pending {
     total: u8,
     pieces: Vec<(u8, Bytes)>,
     payload_bytes: usize,
-    addr: Option<A>,
+    addr: Option<Address>,
     touched: Instant,
 }
 
 /// What one more piece costs against the byte budget. Each is charged two slots because a growing
 /// `Vec` can hold as many spare slots as used ones.
-fn piece_cost<A: AddrCost>(part: &Fragment<A>) -> usize {
+fn piece_cost(part: &Fragment) -> usize {
     let addr = part.addr.as_ref().filter(|_| part.index == 0);
-    2 * size_of::<(u8, Bytes)>() + part.data.len() + addr.map_or(0, AddrCost::heap_bytes)
+    2 * size_of::<(u8, Bytes)>() + part.data.len() + addr.map_or(0, heap_bytes)
 }
 
-impl<A: AddrCost> Pending<A> {
+impl Pending {
     fn held(&self) -> usize {
         size_of::<Self>()
             + self.pieces.len() * 2 * size_of::<(u8, Bytes)>()
             + self.payload_bytes
-            + self.addr.as_ref().map_or(0, AddrCost::heap_bytes)
+            + self.addr.as_ref().map_or(0, heap_bytes)
     }
 
-    fn push(&mut self, part: Fragment<A>) {
+    fn push(&mut self, part: Fragment) {
         if part.index == 0 {
             self.addr = part.addr;
         }
@@ -98,7 +86,7 @@ impl<A: AddrCost> Pending<A> {
             .push((part.index, Bytes::copy_from_slice(&part.data)));
     }
 
-    fn assemble(mut self) -> Option<(A, Bytes)> {
+    fn assemble(mut self) -> Option<(Address, Bytes)> {
         if self.payload_bytes == 0 {
             return None;
         }
@@ -116,14 +104,14 @@ struct Entry {
     queue: mpsc::Sender<(Address, Bytes)>,
 }
 
-struct State<A> {
+struct State {
     sessions: HashMap<u32, Entry>,
-    pending: HashMap<DefragKey, Pending<A>>,
+    pending: HashMap<DefragKey, Pending>,
     next_generation: u64,
     closed: bool,
 }
 
-impl<A: AddrCost> State<A> {
+impl State {
     fn evict(&mut self, id: u32) {
         if self.sessions.remove(&id).is_some() {
             self.pending.retain(|&(session, _), _| session != id);
@@ -134,9 +122,9 @@ impl<A: AddrCost> State<A> {
     fn reassemble(
         &mut self,
         key: DefragKey,
-        part: Fragment<A>,
+        part: Fragment,
         limits: &SessionLimits,
-    ) -> Option<Pending<A>> {
+    ) -> Option<Pending> {
         let total = part.total;
         if part.index >= total {
             return None;
@@ -164,7 +152,7 @@ impl<A: AddrCost> State<A> {
             }
             own = entry.held();
         } else {
-            need += size_of::<Pending<A>>();
+            need += size_of::<Pending>();
         }
         if own + need > limits.max_defrag_bytes {
             return None;
@@ -233,12 +221,12 @@ impl Drop for Inbox {
     }
 }
 
-struct SessionsInner<A> {
-    state: Mutex<State<A>>,
+struct SessionsInner {
+    state: Mutex<State>,
     limits: SessionLimits,
 }
 
-impl<A: AddrCost + Send + 'static> SessionOwner for SessionsInner<A> {
+impl SessionOwner for SessionsInner {
     fn remove_instance(&self, id: u32, generation: u64) {
         let mut state = lock(&self.state);
         if state
@@ -251,17 +239,17 @@ impl<A: AddrCost + Send + 'static> SessionOwner for SessionsInner<A> {
     }
 }
 
-pub struct Sessions<A> {
-    inner: Arc<SessionsInner<A>>,
+pub struct Sessions {
+    inner: Arc<SessionsInner>,
 }
 
-impl<A: AddrCost + Send + 'static> Default for Sessions<A> {
+impl Default for Sessions {
     fn default() -> Self {
         Self::with_limits(SessionLimits::default())
     }
 }
 
-impl<A: AddrCost + Send + 'static> Sessions<A> {
+impl Sessions {
     /// Uses the default connection budgets with a protocol-specific packet limit.
     pub fn new(max_packet_bytes: usize) -> Self {
         Self::with_limits(SessionLimits {
@@ -331,7 +319,7 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
         state.pending.clear();
     }
 
-    pub fn deliver(&self, id: u32, part: Fragment<A>, resolve: impl FnOnce(A) -> Option<Address>) {
+    pub fn deliver(&self, id: u32, part: Fragment) {
         let limits = &self.inner.limits;
         if part.data.len() > limits.max_packet_bytes {
             return;
@@ -348,10 +336,8 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
             drop(state);
             done.and_then(Pending::assemble)
         };
-        if let Some((addr, data)) = whole
-            && let Some(addr) = resolve(addr)
-        {
-            let _ = queue.try_send((addr, data));
+        if let Some(whole) = whole {
+            let _ = queue.try_send(whole);
         }
     }
 }
@@ -369,12 +355,6 @@ mod tests {
 
     use super::*;
 
-    impl AddrCost for &'static str {
-        fn heap_bytes(&self) -> usize {
-            0
-        }
-    }
-
     async fn recv(inbox: &mut Inbox) -> Option<(Address, Bytes)> {
         poll_fn(|cx| inbox.poll_recv(cx)).await
     }
@@ -387,7 +367,7 @@ mod tests {
         }
     }
 
-    fn held<A: AddrCost>(sessions: &Sessions<A>) -> usize {
+    fn held(sessions: &Sessions) -> usize {
         lock(&sessions.inner.state)
             .pending
             .values()
@@ -395,11 +375,11 @@ mod tests {
             .sum()
     }
 
-    fn pending<A>(sessions: &Sessions<A>) -> usize {
+    fn pending(sessions: &Sessions) -> usize {
         lock(&sessions.inner.state).pending.len()
     }
 
-    fn registered<A>(sessions: &Sessions<A>) -> usize {
+    fn registered(sessions: &Sessions) -> usize {
         lock(&sessions.inner.state).sessions.len()
     }
 
@@ -409,37 +389,28 @@ mod tests {
         total: u8,
         addr: Option<&'static str>,
         data: &'static [u8],
-    ) -> Fragment<&'static str> {
+    ) -> Fragment {
         Fragment {
             packet,
             index,
             total,
-            addr,
+            addr: addr.map(|host| Address::new(host, 53)),
             data: Bytes::from_static(data),
         }
     }
 
-    fn piece(
-        index: u8,
-        total: u8,
-        addr: Option<&'static str>,
-        data: &'static [u8],
-    ) -> Fragment<&'static str> {
+    fn piece(index: u8, total: u8, addr: Option<&'static str>, data: &'static [u8]) -> Fragment {
         piece_id(9, index, total, addr, data)
-    }
-
-    fn resolve(host: &'static str) -> Option<Address> {
-        Some(Address::new(host, 53))
     }
 
     #[tokio::test]
     async fn fragments_join_in_any_order_and_the_first_names_the_address() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (id, mut inbox) = sessions.register(|_| Some(1)).unwrap();
-        sessions.deliver(id, piece(2, 3, Some("c"), b"cc"), resolve);
-        sessions.deliver(id, piece(1, 3, None, b"bb"), resolve);
-        sessions.deliver(id, piece(2, 3, Some("z"), b"zz"), resolve);
-        sessions.deliver(id, piece(0, 3, Some("a"), b"aa"), resolve);
+        sessions.deliver(id, piece(2, 3, Some("c"), b"cc"));
+        sessions.deliver(id, piece(1, 3, None, b"bb"));
+        sessions.deliver(id, piece(2, 3, Some("z"), b"zz"));
+        sessions.deliver(id, piece(0, 3, Some("a"), b"aa"));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (addr, whole) = match inbox.poll_recv(&mut cx) {
             Poll::Ready(Some(pkt)) => pkt,
@@ -453,7 +424,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_packet_respects_max_packet_bytes_and_stray_index_is_dropped() {
-        let sessions = Sessions::<&'static str>::new(4);
+        let sessions = Sessions::new(4);
         let (id, mut inbox) = sessions.register(|_| Some(1)).unwrap();
 
         // Single packet within limit passes through zero-copy without touching defrag.
@@ -465,22 +436,21 @@ mod tests {
                 packet: 1,
                 index: 0,
                 total: 1,
-                addr: Some("a"),
+                addr: Some(Address::new("a", 53)),
                 data: backing,
             },
-            resolve,
         );
         let (addr, got) = recv(&mut inbox).await.unwrap();
         assert_eq!(addr, Address::new("a", 53));
         assert_eq!(got.as_ptr(), ptr);
 
         // Single packet exceeding max_packet_bytes is rejected on the common path.
-        sessions.deliver(id, piece(0, 1, Some("a"), b"12345"), resolve);
+        sessions.deliver(id, piece(0, 1, Some("a"), b"12345"));
         // Stray fragment index >= total is dropped.
-        sessions.deliver(id, piece(2, 2, Some("a"), b"x"), resolve);
+        sessions.deliver(id, piece(2, 2, Some("a"), b"x"));
         // All-empty fragmented datagram is dropped.
-        sessions.deliver(id, piece_id(2, 0, 2, Some("a"), b""), resolve);
-        sessions.deliver(id, piece_id(2, 1, 2, None, b""), resolve);
+        sessions.deliver(id, piece_id(2, 0, 2, Some("a"), b""));
+        sessions.deliver(id, piece_id(2, 1, 2, None, b""));
 
         sessions.close();
         assert!(recv(&mut inbox).await.is_none());
@@ -490,13 +460,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_gets_its_datagrams_and_a_taken_id_is_skipped() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (first, mut a) = sessions.register(|taken| (!taken(1)).then_some(1)).unwrap();
         let (second, mut b) = sessions
             .register(|taken| (1..).find(|id| !taken(*id)))
             .unwrap();
         assert_eq!((first, second), (1, 2));
-        sessions.deliver(second, piece(0, 1, Some("b"), b"hi"), resolve);
+        sessions.deliver(second, piece(0, 1, Some("b"), b"hi"));
         let (addr, data) = recv(&mut b).await.unwrap();
         assert_eq!((addr, &data[..]), (Address::new("b", 53), &b"hi"[..]));
         sessions.close();
@@ -505,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_quota_enforces_cap_releases_and_readmits() {
-        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
+        let sessions = Sessions::with_limits(SessionLimits {
             max_sessions: 2,
             ..SessionLimits::default()
         });
@@ -529,9 +499,9 @@ mod tests {
 
     #[tokio::test]
     async fn close_atomically_blocks_concurrent_register_and_zeros_all_quotas() {
-        let sessions = Arc::new(Sessions::<&'static str>::default());
+        let sessions = Arc::new(Sessions::default());
         let (id, _inbox) = sessions.register(|_| Some(1)).unwrap();
-        sessions.deliver(id, piece_id(10, 0, 3, Some("a"), b"hello"), resolve);
+        sessions.deliver(id, piece_id(10, 0, 3, Some("a"), b"hello"));
 
         let ready = Arc::new(Barrier::new(2));
         let after_close = Arc::new(Barrier::new(2));
@@ -544,7 +514,7 @@ mod tests {
             a_worker.wait();
             // Simulate a late handle_uni task arriving at register/deliver right after close().
             let reg = s_worker.register(|_| Some(2));
-            s_worker.deliver(1, piece_id(10, 1, 3, None, b"world"), resolve);
+            s_worker.deliver(1, piece_id(10, 1, 3, None, b"world"));
             reg.is_none()
         });
 
@@ -560,18 +530,18 @@ mod tests {
 
     #[tokio::test]
     async fn recreated_session_inherits_neither_fragments_nor_inbox_release() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (_, old_inbox) = sessions.register(|_| Some(7)).unwrap();
-        sessions.deliver(7, piece(0, 2, Some("old"), b"old"), resolve);
+        sessions.deliver(7, piece(0, 2, Some("old"), b"old"));
         sessions.remove(7);
         let (_, mut new_inbox) = sessions.register(|_| Some(7)).unwrap();
 
         drop(old_inbox);
-        sessions.deliver(7, piece(1, 2, None, b"live"), resolve);
+        sessions.deliver(7, piece(1, 2, None, b"live"));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(new_inbox.poll_recv(&mut cx).is_pending());
 
-        sessions.deliver(7, piece(0, 2, Some("ok"), b"still "), resolve);
+        sessions.deliver(7, piece(0, 2, Some("ok"), b"still "));
         let Poll::Ready(Some((addr, data))) = new_inbox.poll_recv(&mut cx) else {
             panic!("recreated session did not receive its datagram");
         };
@@ -583,7 +553,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn incomplete_packets_expire_across_sessions_and_leave_with_theirs() {
-        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
+        let sessions = Sessions::with_limits(SessionLimits {
             max_sessions: 4,
             max_defrag_entries: 2,
             max_defrag_bytes: 16 * 1024,
@@ -592,27 +562,27 @@ mod tests {
         let (s1, mut i1) = sessions.register(|_| Some(1)).unwrap();
         let (s2, _i2) = sessions.register(|_| Some(2)).unwrap();
 
-        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
-        sessions.deliver(s2, piece_id(1, 0, 2, Some("b"), b"bb"), resolve);
+        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"));
+        sessions.deliver(s2, piece_id(1, 0, 2, Some("b"), b"bb"));
         assert_eq!(pending(&sessions), 2);
 
         // Duplicate fragment at 8s refreshes s1's idle deadline (matching upstream WithUpdateAgeOnGet),
         // while s2 remains untouched since t=0.
         tokio::time::advance(Duration::from_secs(8)).await;
-        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
+        sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"));
 
         // At 11s (> DEFRAG_TTL = 10s), untouched s2 expires while s1 stays alive until t=18s.
         tokio::time::advance(Duration::from_secs(3)).await;
-        sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"), resolve);
+        sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"));
         assert_eq!(pending(&sessions), 2);
-        sessions.deliver(s1, piece_id(3, 1, 2, None, b"!"), resolve);
+        sessions.deliver(s1, piece_id(3, 1, 2, None, b"!"));
         let (addr, data) = queued(&mut i1).unwrap();
         assert_eq!((addr, &data[..]), (Address::new("d", 53), &b"hi!"[..]));
         assert_eq!(pending(&sessions), 1);
 
         // At 18s (10s after s1's t=8s refresh), s1's incomplete entry also expires.
         tokio::time::advance(Duration::from_secs(7)).await;
-        sessions.deliver(s1, piece_id(4, 0, 2, Some("e"), b"part"), resolve);
+        sessions.deliver(s1, piece_id(4, 0, 2, Some("e"), b"part"));
         assert_eq!(pending(&sessions), 1);
         assert!(held(&sessions) > 0);
         // Removing a session purges its pending fragments and returns all quotas.
@@ -624,15 +594,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fragments_with_per_piece_gap_under_ttl_reassemble_past_total_ttl() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
 
         // Each inter-fragment gap (6s) is under DEFRAG_TTL (10s), while total duration (12s) exceeds it.
-        sessions.deliver(sid, piece_id(7, 0, 3, Some("slow"), b"aa"), resolve);
+        sessions.deliver(sid, piece_id(7, 0, 3, Some("slow"), b"aa"));
         tokio::time::advance(Duration::from_secs(6)).await;
-        sessions.deliver(sid, piece_id(7, 1, 3, None, b"bb"), resolve);
+        sessions.deliver(sid, piece_id(7, 1, 3, None, b"bb"));
         tokio::time::advance(Duration::from_secs(6)).await;
-        sessions.deliver(sid, piece_id(7, 2, 3, None, b"cc"), resolve);
+        sessions.deliver(sid, piece_id(7, 2, 3, None, b"cc"));
 
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (addr, whole) = match inbox.poll_recv(&mut cx) {
@@ -645,11 +615,11 @@ mod tests {
         assert_eq!(held(&sessions), 0);
 
         // A gap reaching DEFRAG_TTL still expires the incomplete packet and releases its quotas.
-        sessions.deliver(sid, piece_id(8, 0, 3, Some("late"), b"xx"), resolve);
+        sessions.deliver(sid, piece_id(8, 0, 3, Some("late"), b"xx"));
         tokio::time::advance(Duration::from_secs(6)).await;
-        sessions.deliver(sid, piece_id(8, 1, 3, None, b"yy"), resolve);
+        sessions.deliver(sid, piece_id(8, 1, 3, None, b"yy"));
         tokio::time::advance(DEFRAG_TTL).await;
-        sessions.deliver(sid, piece_id(8, 2, 3, None, b"zz"), resolve);
+        sessions.deliver(sid, piece_id(8, 2, 3, None, b"zz"));
         assert_eq!(pending(&sessions), 1);
 
         sessions.close();
@@ -660,18 +630,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_full_table_drops_its_stalest_packet_for_a_new_one() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (lossy, _inbox) = sessions.register(|_| Some(1)).unwrap();
         let (sid, mut inbox) = sessions.register(|_| Some(2)).unwrap();
         for packet in 0..128 {
-            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), b"lost"), resolve);
+            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), b"lost"));
             tokio::time::advance(Duration::from_millis(1)).await;
         }
-        sessions.deliver(lossy, piece_id(0, 0, 2, Some("a"), b"lost"), resolve);
+        sessions.deliver(lossy, piece_id(0, 0, 2, Some("a"), b"lost"));
         assert_eq!(pending(&sessions), 128);
 
-        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), b"he"), resolve);
-        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"), resolve);
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), b"he"));
+        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"));
         let (_, data) = queued(&mut inbox).unwrap();
         assert_eq!(&data[..], b"here");
         let state = lock(&sessions.inner.state);
@@ -682,23 +652,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_byte_budget_makes_room_for_new_and_held_packets() {
         const BIG: &[u8] = &[0; 30_000];
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (lossy, _inbox) = sessions.register(|_| Some(1)).unwrap();
         let (sid, mut inbox) = sessions.register(|_| Some(2)).unwrap();
-        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), BIG), resolve);
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), BIG));
         for packet in 0..16 {
             tokio::time::advance(Duration::from_millis(1)).await;
-            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), BIG), resolve);
+            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), BIG));
         }
         assert_eq!(pending(&sessions), 17);
 
-        sessions.deliver(sid, piece_id(1, 1, 2, None, BIG), resolve);
+        sessions.deliver(sid, piece_id(1, 1, 2, None, BIG));
         let (_, held_packet) = queued(&mut inbox).unwrap();
         assert_eq!(held_packet.len(), 2 * BIG.len());
 
-        sessions.deliver(lossy, piece_id(16, 0, 2, Some("a"), BIG), resolve);
-        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), BIG), resolve);
-        sessions.deliver(sid, piece_id(2, 1, 2, None, BIG), resolve);
+        sessions.deliver(lossy, piece_id(16, 0, 2, Some("a"), BIG));
+        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), BIG));
+        sessions.deliver(sid, piece_id(2, 1, 2, None, BIG));
         let (_, new_packet) = queued(&mut inbox).unwrap();
         assert_eq!(new_packet.len(), 2 * BIG.len());
         assert!(held(&sessions) <= MAX_DEFRAG_BYTES);
@@ -715,14 +685,14 @@ mod tests {
 
     #[tokio::test]
     async fn stored_pieces_are_detached_and_charged_with_their_slots_and_address() {
-        let sessions = Sessions::<String>::default();
+        let sessions = Sessions::default();
         let (sid, _inbox) = sessions.register(|_| Some(1)).unwrap();
         // A 1-byte slice of a 64 KiB buffer, as Quinn hands datagrams out of its receive slab.
         let slab = Bytes::from(vec![0xAB; 64 * 1024]);
         let range = slab.as_ptr_range();
-        let mut addr = String::with_capacity(200);
-        addr.push_str("a:53");
-        let addr_bytes = addr.capacity();
+        let addr = Address::new("a-very-long-domain-name-exceeding-24-bytes.example.com", 53);
+        let addr_bytes = heap_bytes(&addr);
+        assert!(addr_bytes > 0);
         sessions.deliver(
             sid,
             Fragment {
@@ -732,7 +702,6 @@ mod tests {
                 addr: Some(addr),
                 data: slab.slice(0..1),
             },
-            |a| Address::parse(&a),
         );
         let stored = lock(&sessions.inner.state).pending[&(sid, 1)].pieces[0]
             .1
@@ -740,7 +709,7 @@ mod tests {
         assert!(!range.contains(&stored), "piece retains the receive slab");
         assert_eq!(
             held(&sessions),
-            size_of::<Pending<String>>() + 2 * size_of::<(u8, Bytes)>() + 1 + addr_bytes
+            size_of::<Pending>() + 2 * size_of::<(u8, Bytes)>() + 1 + addr_bytes
         );
         // What is allocated stays within the two slots charged per piece, plus two spare slots in
         // the first allocation, however many pieces the peer announces.
@@ -758,7 +727,6 @@ mod tests {
                     addr: None,
                     data: slab.slice(0..1),
                 },
-                |a| Address::parse(&a),
             );
         }
         let state = lock(&sessions.inner.state);
@@ -769,13 +737,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_total_replaces_the_pending_packet() {
-        let sessions = Sessions::<&'static str>::default();
+        let sessions = Sessions::default();
         let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
-        sessions.deliver(sid, piece_id(3, 0, 2, Some("old"), b"old"), resolve);
-        sessions.deliver(sid, piece_id(3, 0, 3, Some("new"), b"aa"), resolve);
-        sessions.deliver(sid, piece_id(3, 1, 3, None, b"bb"), resolve);
+        sessions.deliver(sid, piece_id(3, 0, 2, Some("old"), b"old"));
+        sessions.deliver(sid, piece_id(3, 0, 3, Some("new"), b"aa"));
+        sessions.deliver(sid, piece_id(3, 1, 3, None, b"bb"));
         assert!(queued(&mut inbox).is_none());
-        sessions.deliver(sid, piece_id(3, 2, 3, None, b"cc"), resolve);
+        sessions.deliver(sid, piece_id(3, 2, 3, None, b"cc"));
         let (addr, data) = queued(&mut inbox).unwrap();
         assert_eq!((addr, &data[..]), (Address::new("new", 53), &b"aabbcc"[..]));
         assert_eq!(held(&sessions), 0);
@@ -783,14 +751,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_piece_larger_than_the_budget_pushes_nothing_out() {
-        let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
+        let sessions = Sessions::with_limits(SessionLimits {
             max_defrag_bytes: 1024,
             ..SessionLimits::default()
         });
         let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
-        sessions.deliver(sid, piece_id(1, 0, 2, Some("a"), b"he"), resolve);
-        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), &[0; 1024]), resolve);
-        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"), resolve);
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("a"), b"he"));
+        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), &[0; 1024]));
+        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"));
         let (_, data) = queued(&mut inbox).unwrap();
         assert_eq!(&data[..], b"here");
         assert_eq!(held(&sessions), 0);
@@ -803,17 +771,17 @@ mod tests {
             panic!("expected domain");
         };
         assert!(!inline_host.is_heap_allocated());
-        assert_eq!(inline.heap_bytes(), 0);
+        assert_eq!(heap_bytes(&inline), 0);
 
         let long = Address::new("a-very-long-domain-name-exceeding-24-bytes.example.com", 53);
         let Address::Domain(ref long_host, _) = long else {
             panic!("expected domain");
         };
         assert!(long_host.is_heap_allocated());
-        assert_eq!(long.heap_bytes(), long_host.capacity());
-        assert!(long.heap_bytes() >= long_host.len());
+        assert_eq!(heap_bytes(&long), long_host.capacity());
+        assert!(heap_bytes(&long) >= long_host.len());
 
         let sock = Address::new("1.1.1.1", 53);
-        assert_eq!(sock.heap_bytes(), 0);
+        assert_eq!(heap_bytes(&sock), 0);
     }
 }

@@ -157,7 +157,7 @@ fn read_at_once(stream: &[u8], fragments: &[Fragment]) -> Option<String> {
 }
 
 fn sniffer() -> QuicSniffer {
-    QuicSniffer::new(Policy::permissive(), DestOverride::ReplaceHost)
+    QuicSniffer::new(Some((Policy::permissive(), DestOverride::ReplaceHost)))
 }
 
 fn varint(value: u64) -> Vec<u8> {

@@ -394,9 +394,8 @@ impl ProxyProviderDef {
                 }
                 out.push(Map::new());
                 if !self.dialer_proxy.is_empty() {
-                    put(
-                        mapping,
-                        "dialer-proxy",
+                    mapping.insert(
+                        "dialer-proxy".into(),
                         Value::String(self.dialer_proxy.clone()),
                     );
                 }
@@ -429,7 +428,7 @@ impl ProxyProviderDef {
         ];
         for (key, value) in flags {
             if let Some(value) = value {
-                put(mapping, key, Value::Bool(value));
+                mapping.insert(key.into(), Value::Bool(value));
             }
         }
         let texts = [
@@ -442,11 +441,11 @@ impl ProxyProviderDef {
         ];
         for (key, value) in texts {
             if let Some(value) = value {
-                put(mapping, key, Value::String(value.clone()));
+                mapping.insert(key.into(), Value::String(value.clone()));
             }
         }
         if let Some(mark) = o.routing_mark {
-            put(mapping, "routing-mark", Value::from(mark));
+            mapping.insert("routing-mark".into(), Value::from(mark));
         }
         if o.proxy_name.is_empty() && o.additional_prefix.is_none() && o.additional_suffix.is_none()
         {
@@ -569,13 +568,6 @@ fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<R
         from_module: false,
         raw: map,
     })
-}
-
-/// Node keys are read without case and with `_` for `-`, first spelling first, so a spelling the
-/// node already has would win over the override.
-fn put(mapping: &mut Map, key: &str, value: Value) {
-    mapping.retain(|existing, _| !existing.replace('_', "-").eq_ignore_ascii_case(key));
-    mapping.insert(key.into(), value);
 }
 
 pub(crate) fn take_rule_providers(

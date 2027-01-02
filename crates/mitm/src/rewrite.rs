@@ -277,7 +277,7 @@ pub(crate) async fn run_work_off_runtime(
             Err(_) => Err("a jq body rewrite ended unexpectedly".to_string()),
         })
     } else {
-        env.room.check();
+        env.room.alert();
         let task = env.tasks.spawn_blocking(work);
         tokio::time::timeout(budget, task)
             .await

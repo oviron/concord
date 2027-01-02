@@ -8,9 +8,12 @@ use concord_tunnel::{ConnTable, Tunnel};
 use tokio_util::sync::CancellationToken;
 
 use super::arbiter::PressureArbiter;
-use super::host::{EngineWatchdogHost, release_shared_pools};
+use super::host::EngineWatchdogHost;
 use super::sampler::{RunArgs, run_loop};
-use super::{ActivePolicy, MemorySource, PlatformMemory, PolicyResolution, WatchdogConfig};
+use super::{
+    ActivePolicy, HostBudget, MemorySource, PlatformMemory, PolicyResolution, Thresholds,
+    WatchdogConfig,
+};
 use crate::engine::{Lifecycle, MitmService};
 use crate::host::ResourceProfile;
 
@@ -20,7 +23,13 @@ struct Running {
 }
 
 /// What a configuration asks of the watchdog, decided before the commit that installs it.
-pub(crate) enum WatchdogPlan {
+pub(crate) struct WatchdogPlan {
+    lines: Option<Thresholds>,
+    step: Step,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
     Keep,
     Stop,
     Start(WatchdogConfig, ActivePolicy),
@@ -51,7 +60,7 @@ impl Memory {
                 mitm,
                 tasks.clone(),
                 life,
-                resources.memory.is_some(),
+                resources.memory.map(HostBudget::new),
             )),
             tasks,
         };
@@ -83,57 +92,62 @@ impl Memory {
         }));
     }
 
-    pub(crate) fn wanted(
-        &self,
-        running: bool,
-        options: &CoreOptions,
-        general: &General,
-    ) -> Option<WatchdogConfig> {
-        running.then(|| WatchdogConfig::from_sources(options, &self.startup.load(), general))
+    pub(crate) fn wanted(&self, options: &CoreOptions, general: &General) -> WatchdogConfig {
+        WatchdogConfig::from_sources(options, &self.startup.load(), general)
     }
 
     pub(crate) fn active_config(&self) -> Option<WatchdogConfig> {
         lock(&self.slot).as_ref().map(|live| live.config)
     }
 
-    /// `None` is a state in which no watchdog runs. One already running the same configuration
-    /// is kept without probing again.
-    pub(crate) fn prepare(&self, config: Option<WatchdogConfig>) -> WatchdogPlan {
-        let Some(config) = config else {
-            return WatchdogPlan::Stop;
+    /// A watchdog already running the same configuration is kept without probing again.
+    pub(crate) fn prepare(&self, config: WatchdogConfig, running: bool) -> WatchdogPlan {
+        let budget = self.host.pressure.budget();
+        let lines = budget.map(|budget| budget.lines_under(config));
+        let step = if running {
+            self.step(config, lines)
+        } else {
+            Step::Stop
         };
+        WatchdogPlan { lines, step }
+    }
+
+    fn step(&self, config: WatchdogConfig, lines: Option<Thresholds>) -> Step {
         if self.active_config() == Some(config) {
-            return WatchdogPlan::Keep;
+            return Step::Keep;
         }
-        match ActivePolicy::select(config, || self.source.available_supported()) {
-            PolicyResolution::Run(policy) => WatchdogPlan::Start(config, policy),
-            PolicyResolution::Disable => WatchdogPlan::Stop,
+        match ActivePolicy::select(config, lines, || self.source.available_supported()) {
+            PolicyResolution::Run(policy) => Step::Start(config, policy),
+            PolicyResolution::Disable => Step::Stop,
             PolicyResolution::Unavailable => {
                 tracing::warn!(
                     "[OOM] the candidate configuration cannot start the watchdog: available memory \
                      is unreadable or unsupported here (set memory-limit)"
                 );
-                WatchdogPlan::Stop
+                Step::Stop
             }
         }
     }
 
     /// Stops what `plan` does not keep and withdraws its pressure.
     pub(crate) fn retire(&self, plan: &WatchdogPlan) {
-        if !matches!(plan, WatchdogPlan::Keep) {
+        if plan.step != Step::Keep {
             self.stop();
         }
     }
 
     pub(crate) fn start(&self, plan: WatchdogPlan) {
-        if let WatchdogPlan::Start(config, policy) = plan {
+        if let (Some(budget), Some(lines)) = (self.host.pressure.budget(), plan.lines) {
+            budget.set(lines);
+        }
+        if let Step::Start(config, policy) = plan.step {
             let running = self.spawn(config, policy);
             *lock(&self.slot) = Some(running);
         }
     }
 
-    pub(crate) fn apply(&self, config: Option<WatchdogConfig>) {
-        let plan = self.prepare(config);
+    pub(crate) fn apply(&self, config: WatchdogConfig, running: bool) {
+        let plan = self.prepare(config, running);
         self.retire(&plan);
         self.start(plan);
     }
@@ -158,13 +172,9 @@ impl Memory {
     }
 
     pub(super) fn set_host_level(&self, level: i32) {
-        self.host.pressure.set_host_with_actions(level, || {
-            release_shared_pools();
-            self.host
-                .tasks
-                .spawn_blocking(concord_platform::release_free_memory);
+        if self.host.pressure.set_host(level) {
             self.notify_external_pressure();
-        });
+        }
     }
 
     pub(super) fn notify_external_pressure(&self) {

@@ -86,6 +86,34 @@ async fn a_device_whose_close_was_dropped_is_closed_by_the_next_reconcile() {
     engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_running_tun_keeps_its_answer_on_ipv6_until_a_config_brings_another() {
+    let (engine, _, _home) = running_as(bare_engine(), "rules:\n  - MATCH,DIRECT\n").await;
+    let starting = start_fake(&TunOptions::default(), Default::default()).unwrap();
+    let finished = starting.finished();
+    {
+        let mut state = engine.config.turn.lock().await;
+        let state = &mut *state;
+        let applied: &mut Applied = state.applied.as_mut().unwrap();
+        applied.general.ipv6 = true;
+        applied.host_ipv6 = true;
+        engine.reconcile_tun(&mut state.tun, applied).await;
+        state.tun.admit(starting).await.unwrap();
+        engine.reconcile_tun(&mut state.tun, applied).await;
+        assert!(
+            finished.wait().now_or_never().is_none(),
+            "the same answer closed the device"
+        );
+        applied.host_ipv6 = false;
+        engine.reconcile_tun(&mut state.tun, applied).await;
+    }
+    assert!(
+        finished.wait().now_or_never().is_some(),
+        "the device runs on with the answer of the config before"
+    );
+    engine.shutdown().await;
+}
+
 /// `/dev/null` is no TUN device, so an admitted start fails on the device; a refused one
 /// never gets there.
 async fn admitted(engine: &Arc<super::Engine>) -> bool {

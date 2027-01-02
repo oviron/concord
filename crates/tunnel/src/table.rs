@@ -249,7 +249,7 @@ impl ConnTable {
         if closing.is_cancelled() {
             return None;
         }
-        let registration = self.prepare(record, 0);
+        let registration = self.prepare(record);
         self.list_under(registration.tracked(), closing)
             .then_some(registration)
     }
@@ -265,24 +265,15 @@ impl ConnTable {
         open
     }
 
-    /// `initial_upload` is what went out with the handshake, which the record starts
-    /// with so its first report is already right.
-    pub fn register(
-        self: &Arc<Self>,
-        record: Arc<ConnRecord>,
-        initial_upload: u64,
-    ) -> Registration {
-        let registration = self.prepare(record, initial_upload);
+    pub fn register(self: &Arc<Self>, record: Arc<ConnRecord>) -> Registration {
+        let registration = self.prepare(record);
         self.list(registration.tracked());
         registration
     }
 
     /// Counts a connection's traffic while keeping it out of `connection.list` until
     /// `list`: MITM decides how a decrypted connection shows once its client answers.
-    pub fn prepare(self: &Arc<Self>, record: Arc<ConnRecord>, initial_upload: u64) -> Registration {
-        if initial_upload > 0 {
-            self.push(Direction::Upload, record.direct, initial_upload);
-        }
+    pub fn prepare(self: &Arc<Self>, record: Arc<ConnRecord>) -> Registration {
         self.usage.enter(&record);
         Registration {
             tracked: Arc::new(Tracked {
@@ -704,7 +695,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let tracked = registration.tracked().clone();
         let (near, mut far) = tokio::io::duplex(64);
         let stream: concord_common::BoxStream =
@@ -732,8 +723,9 @@ mod tests {
     #[tokio::test]
     async fn only_proxy_totals_leave_out_direct_connections() {
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
-        let direct = table.register(record(true), 5);
-        let proxied = table.register(record(false), 0);
+        let direct = table.register(record(true));
+        let proxied = table.register(record(false));
+        direct.tracked().uploaded(5);
         direct.tracked().downloaded(10);
         proxied.tracked().uploaded(3);
         assert_eq!(table.total(false), (8, 10));
@@ -745,7 +737,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let seq = registration.tracked().record.seq;
         registration.tracked().uploaded(5);
         assert!(table.report_once());
@@ -763,7 +755,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let seq = registration.tracked().record.seq;
         registration.tracked().uploaded(5);
         *lock(&sink.during_offer) = Some(Box::new(move || {
@@ -783,8 +775,8 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let by_id = table.register(record(false), 0);
-        let rest = table.register(record(false), 0);
+        let by_id = table.register(record(false));
+        let rest = table.register(record(false));
         let (first, second) = (by_id.tracked().record.seq, rest.tracked().record.seq);
         by_id.tracked().uploaded(3);
         rest.tracked().downloaded(4);
@@ -803,7 +795,7 @@ mod tests {
     async fn a_connection_that_closed_before_it_was_listed_is_listed_with_its_final_totals() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.prepare(record(false), 0);
+        let registration = table.prepare(record(false));
         let tracked = registration.tracked().clone();
         tracked.uploaded(6);
         tracked.downloaded(7);
@@ -881,9 +873,9 @@ mod tests {
     async fn a_close_nobody_explained_says_whether_the_core_closed_it() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let let_go = table.register(record(false), 0);
-        let closed = table.register(record(false), 0);
-        let told = table.register(record(false), 0);
+        let let_go = table.register(record(false));
+        let closed = table.register(record(false));
+        let told = table.register(record(false));
         let seqs = [&let_go, &closed, &told].map(|reg| reg.tracked().record.seq);
         table.close_seqs(&[seqs[1]]);
         told.tracked()
@@ -907,7 +899,7 @@ mod tests {
     async fn dropping_the_registration_removes_and_closes_the_connection() {
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let record = record(false);
-        let registration = table.register(record.clone(), 0);
+        let registration = table.register(record.clone());
         assert_eq!(table.len(), 1);
         drop(registration);
         assert!(table.is_empty());
@@ -922,14 +914,14 @@ mod tests {
         table.set_closed_capacity(CAPTURE);
         let first = record(false);
         let (seq, id) = (first.seq, first.id.clone());
-        let open = table.register(first, 0);
+        let open = table.register(first);
         assert_eq!(table.id_of(seq).as_deref(), Some(id.as_str()));
         drop(open);
         assert!(!table.is_open(&id));
         assert_eq!(table.id_of(seq).as_deref(), Some(id.as_str()));
         assert_eq!(table.id_of(u64::MAX), None);
         for _ in 0..CAPTURE {
-            drop(table.register(record(false), 0));
+            drop(table.register(record(false)));
         }
         assert_eq!(table.id_of(seq), None);
     }
@@ -939,7 +931,7 @@ mod tests {
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let first = record(false);
         let seq = first.seq;
-        drop(table.register(first, 0));
+        drop(table.register(first));
         assert_eq!(table.id_of(seq), None);
     }
 
@@ -950,7 +942,7 @@ mod tests {
         tokio::io::DuplexStream,
     ) {
         let (near, far) = tokio::io::duplex(64);
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         (
             crate::metered::Metered::new(Box::new(near), registration),
             far,
@@ -1027,7 +1019,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_rate_is_measured_over_the_time_since_the_last_read() {
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         assert_eq!(table.now(false), (0, 0));
         registration.tracked().downloaded(2000);
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1041,7 +1033,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         registration.tracked().uploaded(1);
         registration.tracked().uploaded(1);
         tokio::time::sleep(REPORT_INTERVAL * 3).await;
@@ -1059,7 +1051,7 @@ mod tests {
     async fn a_refused_report_drops_a_closed_connection() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         registration.tracked().uploaded(1);
         drop(registration);
         tokio::time::sleep(REPORT_INTERVAL * 10).await;
@@ -1080,7 +1072,7 @@ mod tests {
         })
         .join();
         assert!(table.dirty.is_poisoned());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         registration.tracked().uploaded(1);
         tokio::time::sleep(REPORT_INTERVAL * 3).await;
         assert_eq!(lock(&sink.traffic).len(), 1);
@@ -1131,7 +1123,7 @@ mod tests {
         let sink = ScopedSink::new(true, false);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         table.set_closed_capacity(4);
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let tracked = registration.tracked().clone();
         let seq = tracked.record.seq;
         let id = tracked.record.id.clone();
@@ -1156,7 +1148,7 @@ mod tests {
     async fn last_counter_watcher_leaving_drains_dirty_and_allows_later_resubscribe() {
         let sink = ScopedSink::new(true, true);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let tracked = registration.tracked().clone();
         let seq = tracked.record.seq;
 
@@ -1198,10 +1190,10 @@ mod tests {
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
 
-        let first = table.register(record(false), 0);
-        let second = table.register(record(false), 0);
-        let third = table.register(record(false), 0);
-        let fourth = table.register(record(false), 0);
+        let first = table.register(record(false));
+        let second = table.register(record(false));
+        let third = table.register(record(false));
+        let fourth = table.register(record(false));
         let seqs = [&first, &second, &third, &fourth].map(|reg| reg.tracked().record.seq);
         assert_eq!(table.open.len(), 4);
 
@@ -1250,7 +1242,7 @@ mod tests {
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         table.set_closed_capacity(4);
 
-        let prepared = table.prepare(record(false), 0);
+        let prepared = table.prepare(record(false));
         let prepared_seq = prepared.tracked().record.seq;
         assert!(table.open.is_empty());
         assert_eq!(table.id_of(prepared_seq), None);
@@ -1265,7 +1257,7 @@ mod tests {
         drop(prepared);
         assert!(table.open.is_empty());
 
-        let raced = table.prepare(record(false), 0);
+        let raced = table.prepare(record(false));
         let raced_tracked = raced.tracked().clone();
         let raced_seq = raced_tracked.record.seq;
         let raced_id = raced_tracked.record.id.clone();
@@ -1285,7 +1277,7 @@ mod tests {
         assert!(table.register_under(record(false), &closing).is_none());
         assert!(table.open.is_empty());
 
-        let in_list = table.prepare(record(false), 0);
+        let in_list = table.prepare(record(false));
         let in_list_tracked = in_list.tracked().clone();
         let in_list_seq = in_list_tracked.record.seq;
         let in_list_id = in_list_tracked.record.id.clone();
@@ -1310,7 +1302,7 @@ mod tests {
         for _ in 0..64 {
             let table = table.clone();
             handles.push(tokio::spawn(async move {
-                let reg = table.prepare(record(false), 0);
+                let reg = table.prepare(record(false));
                 let tracked = reg.tracked().clone();
                 let seq = tracked.record.seq;
                 let closer = table.clone();
@@ -1333,7 +1325,7 @@ mod tests {
     async fn listing_twice_announces_once_and_never_reopens_a_closed_entry() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let reg = table.prepare(record(false), 0);
+        let reg = table.prepare(record(false));
         let tracked = reg.tracked().clone();
         table.list(&tracked);
         table.list(&tracked);
@@ -1375,7 +1367,7 @@ mod tests {
         for _ in 0..64 {
             let table = table.clone();
             handles.push(tokio::spawn(async move {
-                let reg = table.prepare(record(false), 0);
+                let reg = table.prepare(record(false));
                 let tracked = reg.tracked().clone();
                 let t2 = table.clone();
                 let ann = tokio::spawn(async move {
@@ -1405,13 +1397,13 @@ mod tests {
         let table = ConnTable::new(sink, crate::test_tasks());
         table.set_closed_capacity(1);
 
-        let reg_a = table.register(record(false), 0);
+        let reg_a = table.register(record(false));
         let seq_a = reg_a.tracked().record.seq;
         let id_a = reg_a.tracked().record.id.clone();
         table.retire(reg_a.tracked());
         assert_eq!(table.id_of(seq_a), Some(id_a));
 
-        let reg_b = table.register(record(false), 0);
+        let reg_b = table.register(record(false));
         let seq_b = reg_b.tracked().record.seq;
         let id_b = reg_b.tracked().record.id.clone();
         drop(reg_b);
@@ -1428,10 +1420,10 @@ mod tests {
     async fn a_pending_close_listed_late_keeps_its_history_entry_single() {
         let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         table.set_closed_capacity(1);
-        let reg_a = table.prepare(record(false), 0);
+        let reg_a = table.prepare(record(false));
         let tracked_a = reg_a.tracked().clone();
         drop(reg_a);
-        let reg_b = table.register(record(false), 0);
+        let reg_b = table.register(record(false));
         let (seq_b, id_b) = (
             reg_b.tracked().record.seq,
             reg_b.tracked().record.id.clone(),
@@ -1459,7 +1451,7 @@ mod tests {
     async fn an_unrelated_unwind_still_delivers_the_registered_close() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let seq = registration.tracked().record.seq;
 
         let unwind = catch_unwind(AssertUnwindSafe(move || {
@@ -1479,7 +1471,7 @@ mod tests {
     async fn a_closed_callback_panic_during_unwind_keeps_the_original_panic() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         sink.panic_on_closed.store(true, Ordering::Relaxed);
 
         let unwind = catch_unwind(AssertUnwindSafe(move || {
@@ -1493,7 +1485,7 @@ mod tests {
         );
         assert!(table.is_empty());
         assert!(!sink.panic_on_closed.load(Ordering::Relaxed));
-        let next = table.register(record(false), 0);
+        let next = table.register(record(false));
         let seq = next.tracked().record.seq;
         drop(next);
         assert_eq!(*lock(&sink.heard), [("closed", seq)]);
@@ -1504,7 +1496,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         *lock(&sink.during_offer) = Some(Box::new(|| panic!("offer unwinds")));
         registration.tracked().uploaded(1);
         tokio::time::sleep(REPORT_INTERVAL * 3).await;
@@ -1521,7 +1513,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let registration = table.register(record(false), 0);
+        let registration = table.register(record(false));
         let seq = registration.tracked().record.seq;
         registration.tracked().uploaded(5);
         let inner = table.clone();
@@ -1550,11 +1542,11 @@ mod tests {
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let inner = table.clone();
         *lock(&sink.during_request) = Some(Box::new(move || {
-            drop(inner.register(record(false), 0));
+            drop(inner.register(record(false)));
             assert_eq!(inner.queued(), 2);
             assert_eq!(inner.len(), 1);
         }));
-        let first = table.register(record(false), 0);
+        let first = table.register(record(false));
         assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
         assert_eq!(lock(&sink.closed).len(), 1);
         drop(first);
@@ -1564,8 +1556,8 @@ mod tests {
     async fn another_drainer_can_hand_over_what_a_panicking_sink_queued() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let first = table.prepare(record(false), 0);
-        let second = table.prepare(record(false), 0);
+        let first = table.prepare(record(false));
+        let second = table.prepare(record(false));
         let (inner, queued) = (table.clone(), second.tracked().clone());
         *lock(&sink.during_request) = Some(Box::new(move || {
             inner.list(&queued);
@@ -1586,10 +1578,10 @@ mod tests {
     async fn a_late_listed_close_is_heard_before_what_its_request_queued() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let late = table.prepare(record(false), 0);
+        let late = table.prepare(record(false));
         let tracked = late.tracked().clone();
         drop(late);
-        let other = table.register(record(false), 0);
+        let other = table.register(record(false));
         let (inner, closing) = (table.clone(), other.tracked().clone());
         *lock(&sink.during_request) = Some(Box::new(move || {
             inner.retire(&closing);
@@ -1608,7 +1600,7 @@ mod tests {
     async fn a_retired_record_listed_late_stays_out_of_open_when_its_request_unwinds() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let reg = table.prepare(record(false), 0);
+        let reg = table.prepare(record(false));
         let tracked = reg.tracked().clone();
         drop(reg);
         sink.panic_on_request.store(true, Ordering::Relaxed);
@@ -1621,7 +1613,7 @@ mod tests {
     async fn a_connection_listed_behind_a_close_all_is_closed() {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
         let closing = table.closing();
-        let prepared = table.prepare(record(false), 0);
+        let prepared = table.prepare(record(false));
         table.close_all();
         assert!(!table.list_under(prepared.tracked(), &closing));
         assert!(prepared.tracked().record.is_closed());

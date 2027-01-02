@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -6,12 +7,15 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::mesh::{MeshControl, MeshLoginBy, MeshPing, MeshStatus, TAILSCALE};
+use concord_common::mesh::{
+    HttpsPermit, MeshControl, MeshLoginBy, MeshPing, MeshStatus, TAILSCALE,
+};
 use concord_common::sync::{AtomicU64, lock};
 use concord_common::{IpVersion, Outbound, OutboundInfo, OutboundKind, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_platform::Platform;
 use concord_proxy::stack::TcpBufferCeilings;
+use concord_tailscale::HttpsAccess;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
 use crate::launch::{Attempt, AttemptExit};
@@ -57,6 +61,8 @@ struct Inner {
     active: ArcSwap<TailnetSlot>,
     changes: watch::Sender<u64>,
     receipts: DirReceipts,
+    /// In memory alone, so that no restart brings back a permit the user has withdrawn.
+    https: HttpsAccess,
 }
 
 type CurrentGuard<'a> = std::sync::MutexGuard<'a, CurrentState>;
@@ -138,6 +144,7 @@ impl Mesh {
                 active: ArcSwap::from_pointee(active),
                 changes,
                 receipts,
+                https: HttpsAccess::default(),
             },
         })
     }
@@ -243,6 +250,7 @@ impl Mesh {
         } = candidate;
         let current = self.lock_current();
         let slot = spec.slot();
+        slot.permit_https(self.inner.https.permit());
         let lease = spec.lease_flag();
         if target == CommitTarget::Running && slot.keep_running(Some(lease), &spec.env) {
             slot.set_inbound(Some(inbound));
@@ -340,6 +348,7 @@ impl Mesh {
             node_tasks: node_tasks.clone(),
             starter,
             receipts,
+            https: self.inner.https.clone(),
         }));
         Committed::Applied
     }
@@ -350,6 +359,13 @@ impl Mesh {
             spec.env.tcp_concurrent = tcp_concurrent;
             spec.env.ipv6 = ipv6;
             spec.slot().swap_env(&spec.env);
+        }
+    }
+
+    /// The ports the core listens on have changed without a new candidate.
+    pub fn set_own_ports(&self, own_ports: BTreeSet<u16>) {
+        if let Some(spec) = &self.lock_current().spec {
+            spec.slot().set_own_ports(own_ports);
         }
     }
 
@@ -439,6 +455,15 @@ impl MeshControl for Mesh {
     async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing> {
         let (_, launch) = self.inner.active.load().controllable()?;
         launch.ping(peer, deadline).await
+    }
+
+    /// The node sees the permit first. The slot takes it under `current`, as a commit does, so
+    /// the later of the two gives the slot the permit in force.
+    fn set_https(&self, permit: Option<HttpsPermit>) {
+        self.inner.https.set(permit);
+        if let Some(spec) = &self.lock_current().spec {
+            spec.slot().permit_https(self.inner.https.permit());
+        }
     }
 }
 

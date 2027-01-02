@@ -139,6 +139,12 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_nameserver: Option<MitmListEdit>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub direct_nameserver: Option<MitmListEdit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub proxy_server_nameserver: Option<MitmListEdit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fallback: Option<MitmListEdit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fake_ip_filter: Option<MitmListEdit>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub nameserver_policy: Vec<MitmDomainEntry>,
@@ -154,6 +160,7 @@ dto! {
         pub lines: Vec<u32>,
     }
 
+    #[derive(Default)]
     pub struct MitmListEdit {
         pub replace: bool,
         pub before: Vec<String>,

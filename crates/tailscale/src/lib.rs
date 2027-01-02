@@ -16,6 +16,7 @@ mod tests;
 mod types;
 mod wire;
 
+pub use control::{Certificate, HttpsAccess, Served};
 pub use data::{Inbound, Outbound};
 pub use digest::{Digest, DigestDns, DigestPeer};
 pub use node::{Node, Started};

@@ -59,7 +59,6 @@ struct Cached {
 /// Name lookups for `remote-dns-resolve`: the query itself travels through the tunnel.
 pub(crate) struct RemoteDns {
     servers: Vec<DnsServer>,
-    ipv6: bool,
     cache: Mutex<HashMap<String, Cached>>,
 }
 
@@ -113,10 +112,9 @@ async fn both(
 }
 
 impl RemoteDns {
-    pub(crate) fn new(servers: Vec<DnsServer>, ipv6: bool) -> Self {
+    pub(crate) fn new(servers: Vec<DnsServer>) -> Self {
         RemoteDns {
             servers,
-            ipv6,
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -168,7 +166,7 @@ impl RemoteDns {
         if let Some(hit) = self.cached(&key) {
             return Ok(hit);
         }
-        let ipv6 = stack.map_or(self.ipv6, |stack| stack.has_ipv6());
+        let ipv6 = stack.is_none_or(|stack| stack.has_ipv6());
         let connect = &connect;
         let exchange = async |server: &DnsServer, rtype| {
             let (id, wire) = query(host, rtype)?;
@@ -271,7 +269,7 @@ mod tests {
     }
 
     async fn lookup(a: Reply, aaaa: Reply) -> (io::Result<LookupIps>, Duration) {
-        let dns = RemoteDns::new(vec![dns_server("tcp://192.0.2.53").unwrap()], true);
+        let dns = RemoteDns::new(vec![dns_server("tcp://192.0.2.53").unwrap()]);
         let connect = |_| {
             let (near, far) = tokio::io::duplex(1024);
             tokio::spawn(serve(far, a.clone(), aaaa.clone()));

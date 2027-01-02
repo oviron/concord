@@ -67,12 +67,12 @@ impl Control {
         &self,
         params: ConnectionWatchParams,
     ) -> Result<Subscription<ConnectionSnapshot, ConnectionDelta>, ApiError> {
-        Ok(streams::connections(
-            &self.engine,
-            &self.bus,
-            params.counters.unwrap_or(true),
-            params.limit,
-        ))
+        let live = if params.counters_only {
+            self.bus.watch_connection_counters()
+        } else {
+            self.bus.watch_connections(params.counters.unwrap_or(true))
+        };
+        Ok(streams::connections(&self.engine, live, params.limit))
     }
 
     pub(super) async fn connection_close(

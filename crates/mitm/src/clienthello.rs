@@ -13,7 +13,7 @@ use concord_common::tls_wire::{
 use tokio::io::AsyncReadExt;
 
 pub(crate) const RECORD_TYPE_HANDSHAKE: u8 = TLS_RECORD_TYPE_HANDSHAKE;
-const MAX_CLIENT_HELLO_LEN: usize = 64 * 1024;
+pub(crate) const MAX_OPENING_LEN: usize = 64 * 1024;
 const MAX_SERVER_NAME_LEN: usize = 255;
 const EXTENSION_ALPN: u16 = 16;
 const READ_AHEAD: usize = 4 * 1024;
@@ -125,6 +125,15 @@ impl Peeker {
         Ok(())
     }
 
+    /// Reads what has arrived; an end of stream is an error.
+    pub async fn read_more(&mut self) -> io::Result<()> {
+        self.buf.reserve(READ_AHEAD);
+        if self.stream.read_buf(&mut self.buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
     /// Ends once the client has closed its side, or never once it sends more, whose first byte
     /// is kept.
     pub async fn closed(&mut self) {
@@ -137,7 +146,7 @@ impl Peeker {
 
     async fn at(&mut self, offset: usize, length: usize) -> Result<&[u8], HelloError> {
         let end = offset + length;
-        if end > MAX_CLIENT_HELLO_LEN {
+        if end > MAX_OPENING_LEN {
             return Err(HelloError::NotClientHello);
         }
         self.fill(end).await?;
@@ -397,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hello_past_the_size_limit_is_refused() {
-        // Use legal <= MAX_TLS_PLAINTEXT records so the total MAX_CLIENT_HELLO_LEN peek
+        // Use legal <= MAX_TLS_PLAINTEXT records so the total MAX_OPENING_LEN peek
         // budget (not the per-record 16 KiB limit) is what refuses the ClientHello.
         let mut body = vec![HANDSHAKE_TYPE_CLIENT_HELLO, 0x01, 0x11, 0x70]; // 70,000 B body
         body.resize(70_004, 0xff);

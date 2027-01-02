@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use concord_common::HttpFacts;
-use concord_common::intercept::{Reject, Route, RuleLabel, UpstreamRequest};
+use concord_common::intercept::{MatchedRule, Reject, Route, UpstreamRequest};
 use concord_config::builtin::Reject as RejectPolicy;
 use http::header::{
     CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
@@ -19,6 +19,7 @@ use hyper_util::rt::TokioIo;
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::activity::ActivityGuard;
 use crate::body::{
     Body, DataHook, EndHook, ExchangeBody, Tap, empty, file_body, from_incoming, full,
 };
@@ -29,8 +30,8 @@ use crate::headers::{
     is_streamed_request, remove_hop_by_hop, text, to_list, version_text, with_host,
 };
 use crate::heads::Heads;
-use crate::rules::{LocalBody, RequestScan, UrlAction, tiny_gif};
-use crate::session::{ActivityGuard, Routed, Session};
+use crate::rules::{LocalBody, RequestScan, Rules, UrlAction, tiny_gif};
+use crate::session::{Routed, Session};
 use crate::target::{TargetUrl, default_port};
 
 pub(crate) const RULE_URL_REWRITE: &str = "URL-REWRITE";
@@ -359,15 +360,15 @@ impl Session {
             return;
         }
         target.cap.answered(answer);
-        let flow = self.upstream_flow(&target.url.host, target.url.port);
+        let flow = self.upstream_flow(target.url.https, &target.url.host, target.url.port);
         let chain = [Arc::<str>::from(match answer {
             AnsweredBy::Reject => "REJECT",
             AnsweredBy::Redirect => "REDIRECT",
             AnsweredBy::MapLocal => "MAP-LOCAL",
             AnsweredBy::Script => "SCRIPT",
         })];
-        let rule = RuleLabel {
-            name: rule.into(),
+        let rule = MatchedRule {
+            type_name: rule.into(),
             payload: payload.into(),
             index: None,
         };
@@ -382,7 +383,7 @@ impl Session {
         target: &'a Target,
     ) -> impl Future<Output = Result<Option<Routed>, Unsent>> + Send + 'a {
         let apart = self
-            .routes_apart(&out.url.host, out.url.port)
+            .routes_apart(out.url.https, &out.url.host, out.url.port)
             .then(|| (out.url.clone(), http_facts(out)));
         async move {
             match apart {
@@ -398,7 +399,7 @@ impl Session {
         http: Arc<HttpFacts>,
         target: &Target,
     ) -> Result<Option<Routed>, Unsent> {
-        let flow = self.upstream_flow(&url.host, url.port);
+        let flow = self.upstream_flow(url.https, &url.host, url.port);
         let dialer = &self.core.shared.dialer;
         let request = UpstreamRequest {
             flow: flow.clone(),
@@ -428,7 +429,7 @@ impl Session {
             Some(rule) => tracing::info!(
                 "[MITM] {exit} {} (match {}/{})",
                 url.raw,
-                rule.name,
+                rule.type_name,
                 rule.payload
             ),
             None => tracing::info!("[MITM] {exit} {}", url.raw),
@@ -462,10 +463,11 @@ impl Session {
         &self,
         out: &mut OutRequest,
         target: &mut Target,
+        rules: &Rules,
         scan: &mut RequestScan,
     ) -> Option<LocalAnswer> {
-        if self.rewrite_request_headers(out, target, scan) {
-            *scan = self.core.config.rules.scan_request(&out.url.raw);
+        if self.rewrite_request_headers(out, target, rules, scan) {
+            *scan = rules.scan_request(&out.url.raw);
             target.url = out.url.clone();
         }
         if scan.url_rewrites.is_empty() && scan.map_locals.is_empty() {
@@ -473,7 +475,7 @@ impl Session {
         }
         let version = target.version;
         let head = || request_text(out, version);
-        match self.answer_locally(&Heads::new(Some(&head), None), target, scan) {
+        match self.answer_locally(&Heads::new(Some(&head), None), target, rules, scan) {
             ControlFlow::Break(answer) => return Some(answer),
             ControlFlow::Continue(false) => {}
             ControlFlow::Continue(true) => {
@@ -489,11 +491,11 @@ impl Session {
         &self,
         heads: &Heads<'_>,
         target: &mut Target,
+        rules: &Rules,
         scan: &mut RequestScan,
     ) -> ControlFlow<LocalAnswer, bool> {
-        let rules = &self.core.config.rules;
         let mut moved = false;
-        if let Some((rule, replaced)) = rules.rewrite_url_from(scan, &target.url.raw, heads) {
+        if let Some((rule, replaced, to)) = rules.rewrite_url_from(scan, &target.url, heads) {
             match rule.action {
                 UrlAction::Redirect302 | UrlAction::Redirect307 => {
                     target.cap.note(
@@ -524,7 +526,7 @@ impl Session {
                     };
                     return ControlFlow::Break((status, headers, LocalBody::Bytes(Bytes::new())));
                 }
-                UrlAction::Header => match TargetUrl::parse_http(&replaced) {
+                UrlAction::Header => match to {
                     Some(rewritten) => {
                         target.cap.note(
                             "url-rewrite",
@@ -613,8 +615,13 @@ impl Session {
             url: target.url.clone(),
             body: self.exchange_body(body, length),
         };
-        let mut scan = self.core.config.rules.scan_request(&out.url.raw);
-        if let Some((status, headers, data)) = self.rewrite_head(&mut out, &mut target, &mut scan) {
+        let Ok(rules) = self.rules.borrow(&self.core).await else {
+            return Err(aborted(&cap, "the section was replaced"));
+        };
+        let mut scan = rules.scan_request(&out.url.raw);
+        if let Some((status, headers, data)) =
+            self.rewrite_head(&mut out, &mut target, &rules, &mut scan)
+        {
             return Ok(answer_local(
                 &cap,
                 &parts.method,
@@ -627,7 +634,9 @@ impl Session {
             .await);
         }
         tracing::debug!("[MITM] {} {}", out.method, target.url.host);
-        let (verdict, resp_plan) = self.rewrite_request(&mut out, &mut target, &scan).await;
+        let (verdict, resp_plan) = self
+            .rewrite_request(&mut out, &mut target, &rules, &scan)
+            .await;
         let answer = match verdict {
             Verdict::Send if !target.past_limit() => None,
             Verdict::Answer(answer) if !target.past_limit() => Some(answer),
@@ -659,7 +668,7 @@ impl Session {
             };
             let mut body = self.exchange_body(incoming, length);
             match self
-                .rewrite_response(&mut head, &mut body, &sent, &mut target, &resp_plan)
+                .rewrite_response(&mut head, &mut body, &sent, &mut target, &rules, &resp_plan)
                 .await
             {
                 Ok(()) => {}

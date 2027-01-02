@@ -134,9 +134,6 @@ impl EncryptedRead {
         self.wire = Vec::new();
         &mut self.io
     }
-    pub(crate) fn has_pending_plaintext(&self) -> bool {
-        matches!(self.state, ReadState::Plain) && self.position < self.plain_len
-    }
     pub(crate) fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
         if matches!(self.state, ReadState::Plain) {
             let (plain, _) = self.wire.split_at(self.plain_len);

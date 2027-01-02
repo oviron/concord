@@ -10,7 +10,6 @@ mod hpack_tables;
 mod http;
 mod quic;
 mod quic_crypto;
-mod skip_list;
 mod tls;
 
 #[cfg(test)]
@@ -19,6 +18,7 @@ pub(crate) mod testdata;
 pub(crate) mod testkit;
 
 pub use concord_dns::{DomainMatch, IpMatch};
-pub(crate) use dispatcher::QuicPlan;
 pub use dispatcher::{Dispatcher, DispatcherConfig, SniffTarget, SnifferEntry, SnifferKind};
+pub(crate) use dispatcher::{MAX_SNIFF_BUFFER, QuicPlan};
+pub(crate) use http::opens_http;
 pub(crate) use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome, opens_quic};

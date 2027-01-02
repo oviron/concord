@@ -4,9 +4,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use concord_common::Tasks;
-use futures_util::stream::BoxStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -18,9 +16,7 @@ use crate::options::TunOptions;
 use crate::redirect::Redirect;
 #[cfg(linux_host)]
 use crate::redirect::{self, AutoRedirect};
-use crate::route::{
-    self, IfaceInfo, Op, Os, Plan, RouteBackend, RouteSession, RuleRange, Step, Swept,
-};
+use crate::route::{self, IfaceInfo, Os, Plan, RouteBackend, RouteSession};
 use crate::stack::{Congestion, DnsConfig, FlowSink, StackOptions, StackStats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,30 +79,13 @@ pub trait SelfExclusion: Send + Sync {
     fn release(&self);
 }
 
-pub(crate) type BoxedBackend = Box<dyn RouteBackend>;
-
-#[async_trait]
-impl RouteBackend for BoxedBackend {
-    async fn apply(&mut self, op: Op, step: &Step) -> io::Result<()> {
-        (**self).apply(op, step).await
-    }
-
-    async fn sweep_rules(&mut self, range: RuleRange) -> io::Result<Swept> {
-        (**self).sweep_rules(range).await
-    }
-
-    fn rule_deletions(&mut self, priorities: Vec<u32>) -> io::Result<BoxStream<'static, ()>> {
-        (**self).rule_deletions(priorities)
-    }
-}
-
 #[cfg(not(any(linux_host, target_os = "macos", target_os = "windows")))]
 struct NullBackend;
 
 #[cfg(not(any(linux_host, target_os = "macos", target_os = "windows")))]
-#[async_trait]
+#[async_trait::async_trait]
 impl RouteBackend for NullBackend {
-    async fn apply(&mut self, _op: Op, _step: &Step) -> io::Result<()> {
+    async fn apply(&mut self, _op: route::Op, _step: &route::Step) -> io::Result<()> {
         Ok(())
     }
 }
@@ -115,7 +94,7 @@ impl RouteBackend for NullBackend {
     not(linux_host),
     allow(unused_variables, reason = "only netlink drives a connection")
 )]
-fn platform_backend(tasks: &Tasks) -> io::Result<BoxedBackend> {
+fn platform_backend(tasks: &Tasks) -> io::Result<Box<dyn RouteBackend>> {
     #[cfg(linux_host)]
     {
         Ok(Box::new(route::NetlinkBackend::connect(tasks)?))
@@ -134,7 +113,7 @@ pub(crate) struct Platform {
     pub device_name: String,
     #[cfg_attr(not(linux_host), allow(dead_code, reason = "read by auto-redirect"))]
     pub device_index: u32,
-    pub backend: BoxedBackend,
+    pub backend: Box<dyn RouteBackend>,
     pub plan: Plan,
 }
 
@@ -174,8 +153,7 @@ pub struct TunRunner {
     stats: Arc<StackStats>,
     notes: Vec<String>,
     stack_ended: watch::Receiver<Option<(io::ErrorKind, String)>>,
-    /// Resolves once the generation is undone, or its task is gone.
-    closing: oneshot::Receiver<()>,
+    finished: Finished,
     /// The only sender: dropping it is the request to close.
     close: oneshot::Sender<()>,
 }
@@ -266,14 +244,14 @@ impl Handoff {
 /// Without a runtime the task is dropped unpolled, which still fires `finished`.
 fn launch<F, W>(tasks: &Tasks, work: F) -> Starting
 where
-    F: FnOnce(Handoff) -> W,
+    F: FnOnce(Handoff, Finished) -> W,
     W: Future<Output = ()> + Send + 'static,
 {
     let token = CancellationToken::new();
     let finished = Finished(token.clone());
     let (handoff, result) = oneshot::channel();
     let ended = token.drop_guard();
-    let work = work(Handoff(handoff));
+    let work = work(Handoff(handoff), finished.clone());
     tasks.spawn_to_end(async move {
         let _ended = ended;
         work.await;
@@ -286,7 +264,7 @@ struct Generation {
     redirect: Option<AutoRedirect>,
     stop: CancellationToken,
     stack: Option<JoinHandle<Option<io::Result<()>>>>,
-    session: Option<RouteSession<BoxedBackend>>,
+    session: Option<RouteSession>,
     exclusion: Option<Arc<dyn SelfExclusion>>,
     keeper: Keeper,
 }
@@ -323,7 +301,7 @@ impl Generation {
             }
         }
         drop(std::mem::take(&mut self.keeper));
-        // A route that could not be deleted leads to the device until it closes.
+        // A route left in place leads to the device until it closes.
         if let Some(exclusion) = self.exclusion.take() {
             exclusion.release();
         }
@@ -342,8 +320,6 @@ struct Live {
     runner: TunRunner,
     generation: Generation,
     closed: oneshot::Receiver<()>,
-    /// Held until the generation is undone.
-    undone: oneshot::Sender<()>,
 }
 
 /// `starting` owns whatever a start takes, so a failed one has let go of it before the
@@ -353,7 +329,6 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
         runner,
         mut generation,
         closed,
-        undone,
     } = match starting.await {
         Ok(live) => live,
         Err(err) => return handoff.fail(err),
@@ -365,7 +340,6 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
         never = generation.keep_rules() => match never {},
     }
     let _ = generation.close().await;
-    drop(undone);
 }
 
 async fn bring_up<D: Device>(
@@ -375,6 +349,7 @@ async fn bring_up<D: Device>(
     platform: Platform,
     deps: TunDeps,
     dns: Option<Arc<DnsConfig>>,
+    finished: Finished,
 ) -> Result<Live, StartError> {
     let TunDeps {
         sink,
@@ -467,20 +442,18 @@ async fn bring_up<D: Device>(
     }
 
     let (close, closed) = oneshot::channel::<()>();
-    let (undone, closing) = oneshot::channel();
     let runner = TunRunner {
         device_name,
         stats,
         notes,
         stack_ended,
-        closing,
+        finished,
         close,
     };
     Ok(Live {
         runner,
         generation,
         closed,
-        undone,
     })
 }
 
@@ -522,6 +495,7 @@ async fn begin(
     mut options: TunOptions,
     source: DeviceSource,
     deps: TunDeps,
+    finished: Finished,
 ) -> Result<Live, StartError> {
     let dns = dns_config(&options, &deps)?;
     let os = routes_on(&source);
@@ -531,7 +505,7 @@ async fn begin(
         redirect::take_over().await;
     }
     let (device, keeper, platform) = open(&options, source, &deps.tasks).await?;
-    bring_up(options, device, keeper, platform, deps, dns).await
+    bring_up(options, device, keeper, platform, deps, dns, finished).await
 }
 
 impl TunRunner {
@@ -539,8 +513,8 @@ impl TunRunner {
     pub fn start(options: &TunOptions, source: DeviceSource, deps: TunDeps) -> Starting {
         let options = options.clone();
         let tasks = deps.tasks.clone();
-        launch(&tasks, move |handoff| {
-            run(handoff, begin(options, source, deps))
+        launch(&tasks, move |handoff, finished| {
+            run(handoff, begin(options, source, deps, finished))
         })
     }
 
@@ -555,10 +529,10 @@ impl TunRunner {
     ) -> Starting {
         let options = options.clone();
         let tasks = deps.tasks.clone();
-        launch(&tasks, move |handoff| {
+        launch(&tasks, move |handoff, finished| {
             run(
                 handoff,
-                bring_up(options, device, keeper, platform, deps, dns),
+                bring_up(options, device, keeper, platform, deps, dns, finished),
             )
         })
     }
@@ -586,9 +560,11 @@ impl TunRunner {
     }
 
     pub async fn stop(self) {
-        let TunRunner { closing, close, .. } = self;
+        let TunRunner {
+            finished, close, ..
+        } = self;
         drop(close);
-        let _ = closing.await;
+        finished.wait().await;
     }
 }
 
@@ -614,6 +590,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use concord_common::sync::lock;
     use concord_common::{BoxStream, FlowKey, UdpReply};
     use futures_util::task::AtomicWaker;
@@ -622,6 +599,7 @@ mod tests {
 
     use crate::options::Prefix;
     use crate::route::fake::{FakeRule, Gate, Recorder, SweepHold, SweepPoint};
+    use crate::route::{Op, RuleRange, Step, Swept};
     use crate::testing::{FakeDevice, fake_device};
 
     struct Null;

@@ -82,6 +82,7 @@ pub struct Meta {
     pub src_ip: Option<IpAddr>,
     pub dns_mode: Option<DnsMode>,
     pub sniff_host: Option<Host>,
+    pub module_name: concord_common::intercept::ModuleName,
     pub dst_port: u16,
 }
 
@@ -104,6 +105,7 @@ impl Meta {
             dst_port: self.dst_port,
             dns_mode: &mut self.dns_mode,
             sniff_host: &mut self.sniff_host,
+            module_name: &mut self.module_name,
         }
     }
 }

@@ -75,10 +75,6 @@ impl ComposeError {
     pub fn at(stage: Stage) -> impl FnOnce(ConfigError) -> ComposeError {
         move |error| ComposeError { stage, error }
     }
-
-    fn at_script(error: ConfigError) -> ComposeError {
-        ComposeError::at(Stage::Script)(error)
-    }
 }
 
 pub struct Made {
@@ -99,14 +95,10 @@ pub fn compose(host: &dyn Host, recipe: &Recipe) -> Result<Made, ComposeError> {
     if bytes.is_empty() {
         return Err(at_source(ConfigError::new("the profile is empty")));
     }
-    let mut document = read_document(bytes).map_err(ComposeError::at(Stage::Source))?;
-    if let Some(script) = &recipe.script {
-        let source = Sha256::digest(bytes);
-        document = scripted(host, recipe, script, document, &source).map_err(|mut err| {
-            err.error = err.error.with_path("/script");
-            err
-        })?;
-    }
+    let mut document = match &recipe.script {
+        Some(script) => scripted(host, recipe, script, bytes)?,
+        None => read_source(bytes)?,
+    };
     let losses = restrict_source(&mut document.root, &recipe.source);
     if let Some(dir) = &recipe.providers {
         confine_providers(&mut document.root, dir);
@@ -119,22 +111,33 @@ pub fn compose(host: &dyn Host, recipe: &Recipe) -> Result<Made, ComposeError> {
     Ok(Made { document, inbounds })
 }
 
+fn read_source(bytes: &[u8]) -> Result<ParsedDocument, ComposeError> {
+    read_document(bytes).map_err(ComposeError::at(Stage::Source))
+}
+
+/// A kept output that is not empty stands in for the source, which read when it was made.
 fn scripted(
     host: &dyn Host,
     recipe: &Recipe,
     script: &str,
-    document: ParsedDocument,
-    source: &[u8],
+    bytes: &[u8],
 ) -> Result<ParsedDocument, ComposeError> {
-    let failed = ComposeError::at_script;
-    let code = host.read(script).map_err(|err| failed(open(script, err)))?;
+    let failed = |err: ConfigError| ComposeError::at(Stage::Script)(err.with_path("/script"));
+    let code = match host.read(script) {
+        Ok(code) => code,
+        Err(err) => {
+            read_source(bytes)?;
+            return Err(failed(open(script, err)));
+        }
+    };
     let (key, slot) = (
-        cache_key(source, &code, host.build()),
+        cache_key(&Sha256::digest(bytes), &code, host.build()),
         cache_slot(&recipe.source.path),
     );
     if let Some(kept) = host.kept(&slot).and_then(|bytes| cached(bytes, &key)) {
-        return Ok(kept.unwrap_or(document));
+        return kept.map_or_else(|| read_source(bytes), Ok);
     }
+    let document = read_source(bytes)?;
     let input = script_input(&document).map_err(failed)?;
     let output = run_profile_script(&code, &input, host.console(script)).map_err(failed)?;
     drop(input);

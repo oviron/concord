@@ -1,8 +1,8 @@
 //! Which packets pass, by the tailnet's access rules and by the flows this node opened.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use concord_common::lru::LruCache;
 use concord_common::mesh::PEERAPI_PORT;
 
 use super::packet::{Fragment, ICMPV4, ICMPV6, Parsed, SCTP, TCP, TSMP, UDP};
@@ -26,12 +26,11 @@ pub(crate) enum Verdict {
     Drop(&'static str),
 }
 
-#[derive(Default)]
 pub(crate) struct Filter {
     /// None until the first install: nothing comes in.
     policy: Option<Policy>,
-    flows: Flows,
-    jailed_flows: Flows,
+    flows: LruCache<Flow, ()>,
+    jailed_flows: LruCache<Flow, ()>,
 }
 
 struct Policy {
@@ -43,7 +42,11 @@ struct Policy {
 
 impl Filter {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            policy: None,
+            flows: LruCache::new(FLOW_CAPACITY),
+            jailed_flows: LruCache::new(FLOW_CAPACITY),
+        }
     }
 
     /// Keeps the flows: a new key or new rules do not break an exchange under way.
@@ -88,7 +91,10 @@ impl Filter {
             } else {
                 &mut self.flows
             };
-            flows.insert(Flow::of(&parsed).reversed());
+            if flows.is_empty() {
+                flows.reserve();
+            }
+            flows.insert(Flow::of(&parsed).reversed(), ());
         }
         Verdict::Pass
     }
@@ -129,7 +135,9 @@ impl Filter {
             (TCP, _) => {
                 !parsed.is_tcp_syn() || allows_port(rules, &parsed) || policy.is_peer_api(&parsed)
             }
-            (UDP | SCTP, _) => flows.touch(&Flow::of(&parsed)) || allows_port(rules, &parsed),
+            (UDP | SCTP, _) => {
+                flows.get(&Flow::of(&parsed)).is_some() || allows_port(rules, &parsed)
+            }
             _ => allows(rules, &parsed, Some(parsed.protocol), |to| {
                 to.first == 0 && to.last == u16::MAX
             }),
@@ -229,79 +237,6 @@ impl Flow {
             src: self.dst,
             dst: self.src,
         }
-    }
-}
-
-struct Slot {
-    flow: Flow,
-    newer: usize,
-    older: usize,
-}
-
-/// The flows used last, linked in a ring from `newest` to ever older ones and round again.
-#[derive(Default)]
-struct Flows {
-    index: HashMap<Flow, usize>,
-    slots: Vec<Slot>,
-    newest: usize,
-}
-
-impl Flows {
-    fn touch(&mut self, flow: &Flow) -> bool {
-        let Some(&at) = self.index.get(flow) else {
-            return false;
-        };
-        if at != self.newest {
-            let Slot { newer, older, .. } = self.slots[at];
-            self.slots[newer].older = older;
-            self.slots[older].newer = newer;
-            self.link(at);
-        }
-        true
-    }
-
-    fn insert(&mut self, flow: Flow) {
-        if self.touch(&flow) {
-            return;
-        }
-        if self.slots.is_empty() {
-            // Room for twice the entries lets the map rehash in place as flows come and go.
-            self.index.reserve(2 * FLOW_CAPACITY);
-            self.slots.reserve_exact(FLOW_CAPACITY);
-        }
-        let at = self.slots.len();
-        if at < FLOW_CAPACITY {
-            self.slots.push(Slot {
-                flow,
-                newer: at,
-                older: at,
-            });
-            self.index.insert(flow, at);
-            self.link(at);
-        } else {
-            // The oldest follows the newest round the ring, so taking its slot moves no link.
-            let oldest = self.slots[self.newest].newer;
-            self.index.remove(&self.slots[oldest].flow);
-            self.slots[oldest].flow = flow;
-            self.index.insert(flow, oldest);
-            self.newest = oldest;
-        }
-    }
-
-    fn link(&mut self, at: usize) {
-        let head = self.newest;
-        let tail = self.slots[head].newer;
-        self.slots[at].older = head;
-        self.slots[at].newer = tail;
-        self.slots[head].newer = at;
-        self.slots[tail].older = at;
-        self.newest = at;
-    }
-
-    fn clear(&mut self) {
-        self.index.clear();
-        self.slots.clear();
-        self.newest = 0;
     }
 }
 

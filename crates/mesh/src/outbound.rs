@@ -1,12 +1,14 @@
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use concord_common::addr::{unmap, unmap_socket};
 use concord_common::error::{context, shared};
 use concord_common::mesh::{Refused, SERVICE_V4, SERVICE_V6, TAILSCALE, same_name};
 use concord_common::packet::{UdpIp, UdpTarget};
+use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, IpVersion, LookupIps,
     NameAnswer, Outbound, OutboundInfo, PacketSession, Underlay,
@@ -30,6 +32,9 @@ pub(crate) struct TailscaleOutbound {
 
 /// Only netstack answered these. An exit node must never be sent them.
 const SERVICE_ADDRS: [IpAddr; 2] = [IpAddr::V4(SERVICE_V4), IpAddr::V6(SERVICE_V6)];
+
+/// How many targets a UDP session remembers having let through.
+const MAX_ADMITTED: usize = 16_384;
 
 /// Of several addresses turned away, the greatest reason is the one reported.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -502,6 +507,7 @@ impl TailscaleOutbound {
                     tunnel.stack.bind_udp()?,
                     TailscaleUdp {
                         peer: peer.map(|addr| UdpTarget { addr, exit }),
+                        admitted: Mutex::new([SocketAddr::new(ip, hint.port())].into()),
                         tunnel: tunnel.clone(),
                         slot: self.slot.clone(),
                         resolver: cx.env.session_resolver().clone(),
@@ -523,10 +529,42 @@ impl TailscaleOutbound {
 
 struct TailscaleUdp {
     peer: Option<UdpTarget>,
+    /// The targets in the tailnet that flows were let through to, up to [`MAX_ADMITTED`].
+    admitted: Mutex<HashSet<SocketAddr>>,
     tunnel: Arc<Tunnel>,
     slot: TailnetSlot,
     resolver: Arc<dyn HostResolver>,
     initiator: Initiator,
+}
+
+impl TailscaleUdp {
+    /// `open` says whether `target` was let through before.
+    fn check(&self, target: UdpTarget, open: impl FnOnce() -> bool) -> io::Result<UdpTarget> {
+        let view = self.slot.view();
+        let ip = target.addr.ip();
+        match judge(&view, ip, target.exit) {
+            Ok(Admit::Wait(_)) => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tailscale claims are still settling",
+            )),
+            Ok(admit) => {
+                let exit = matches!(admit, Admit::Exit);
+                Ok(UdpTarget { exit, ..target })
+            }
+            // Joining an overlapping network steers what is opened next, not a flow already here.
+            Err(Denied::Unrouted)
+                if view.ready_stack_id == Some(self.tunnel.stack_id())
+                    && view.snapshot.claims.overlapped(ip)
+                    && open() =>
+            {
+                Ok(UdpTarget {
+                    exit: false,
+                    ..target
+                })
+            }
+            Err(denied) => Err(denied.error(&Address::Socket(target.addr))),
+        }
+    }
 }
 
 impl SessionTunnel<UdpIp> for TailscaleUdp {
@@ -566,29 +604,19 @@ impl SessionTunnel<UdpIp> for TailscaleUdp {
     }
 
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
-        let view = self.slot.view();
-        let ip = target.addr.ip();
-        match judge(&view, ip, target.exit) {
-            Ok(Admit::Wait(_)) => Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "tailscale claims are still settling",
-            )),
-            Ok(admit) => {
-                let exit = matches!(admit, Admit::Exit);
-                Ok(UdpTarget { exit, ..target })
+        let addr = unmap_socket(target.addr);
+        let target = self.check(target, || lock(&self.admitted).contains(&addr))?;
+        if !target.exit {
+            let mut admitted = lock(&self.admitted);
+            if admitted.len() < MAX_ADMITTED {
+                admitted.insert(addr);
             }
-            // Joining an overlapping network steers what is opened next, not a flow already here.
-            Err(Denied::Unrouted)
-                if view.ready_stack_id == Some(self.tunnel.stack_id())
-                    && view.snapshot.claims.overlapped(ip) =>
-            {
-                Ok(UdpTarget {
-                    exit: false,
-                    ..target
-                })
-            }
-            Err(denied) => Err(denied.error(&Address::Socket(target.addr))),
         }
+        Ok(target)
+    }
+
+    fn keep_udp(&self, target: UdpTarget) -> io::Result<()> {
+        self.check(target, || true).map(drop)
     }
 }
 
@@ -596,11 +624,9 @@ impl SessionTunnel<UdpIp> for TailscaleUdp {
 mod tests {
     use std::future::poll_fn;
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use concord_common::mesh::MeshClaims as _;
-    use concord_common::sync::lock;
     use concord_common::{
         DialEnv, HostResolver, Initiator, LookupIps, MeshName, OutboundInfo, OutboundKind,
         PacketBuf, Tasks,
@@ -1233,6 +1259,52 @@ mod tests {
 
         slot.close(Close::Retired).run();
         assert!(flow.admit_udp(addr.into()).is_err());
+        stop.cancel();
+        attempt.node.revoke();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joining_an_overlapping_network_leaves_a_udp_session_only_the_targets_it_had() {
+        let platform = Arc::<TestPlatform>::default();
+        let (slot, attempt, stop) = slot_with_a_lan_subnet(&platform);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            dialer_proxy: None,
+            info: test_outbound_info(),
+        };
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let target = |last, port| SocketAddr::from(([192, 168, 1, last], port));
+        let (first, second, fresh) = (target(7, 53), target(8, 53), target(9, 53));
+        let session = async || {
+            let hint = Address::Socket(first);
+            outbound.associate(&cx, &hint).await.unwrap()
+        };
+        let (flow, full) = (session().await, session().await);
+        flow.admit_udp(second.into()).unwrap();
+        for port in 1..=MAX_ADMITTED as u16 {
+            full.admit_udp(target(7, port).into()).unwrap();
+        }
+        let past = target(8, 1);
+        full.admit_udp(past.into())
+            .expect("a full record turns nothing away");
+
+        platform.join(&[([192, 168, 1, 5].into(), 24)]);
+        assert_eq!(slot.addr(fresh.ip()), None);
+        let denied = |session: &Arc<dyn PacketSession>, target: SocketAddr| {
+            let refused = session.admit_udp(target.into()).err();
+            refused.map(|err| err.kind())
+        };
+        let refused = Some(io::ErrorKind::AddrNotAvailable);
+        assert_eq!(denied(&flow, first), None, "the first target");
+        assert_eq!(denied(&flow, second), None, "a later target");
+        assert_eq!(denied(&flow, fresh), refused, "a new target");
+        assert_eq!(denied(&full, first), None, "remembered");
+        assert_eq!(denied(&full, past), refused, "past a full record");
+        let mut pkt = PacketBuf::from_slice(b"ping");
+        poll_fn(|c| full.poll_target_with(c, None, &mut pkt, past.into()))
+            .await
+            .expect("its open flow goes on");
         stop.cancel();
         attempt.node.revoke();
     }

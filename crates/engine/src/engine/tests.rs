@@ -120,26 +120,21 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
     let applied = state.applied.as_ref().unwrap();
     let started = engine
         .memory
-        .wanted(true, &engine.env.options.current.load(), &applied.general)
-        .unwrap();
+        .wanted(&engine.env.options.current.load(), &applied.general);
     assert!(started.enabled);
     assert_eq!(
         (started.memory_limit, started.safety_margin),
-        (50 << 20, 5 << 20)
+        (50 << 20, 4 << 20)
     );
-    let patched = engine
-        .memory
-        .wanted(
-            true,
-            &CoreOptions {
-                memory_limit: Some(30 << 20),
-                ..Default::default()
-            },
-            &applied.general,
-        )
-        .unwrap();
+    let patched = engine.memory.wanted(
+        &CoreOptions {
+            memory_limit: Some(30 << 20),
+            ..Default::default()
+        },
+        &applied.general,
+    );
     assert_eq!(patched.memory_limit, 30 << 20);
-    assert_eq!(patched.safety_margin, 5 << 20);
+    assert_eq!(patched.safety_margin, 4 << 20);
     drop(state);
     engine.shutdown().await;
 }
@@ -160,7 +155,7 @@ async fn every_host_runs_an_enabled_section_and_says_so() {
         assert!(engine.capabilities().features.mitm);
         let mitm = engine.mitm.current_mitm().unwrap();
         let budgets = mitm.memory_usage(true).unwrap().budgets.unwrap();
-        let held = (budgets.body_bytes.1, budgets.quick_js_slots.1) == (2 << 20, 1);
+        let held = (budgets.body_bytes.1, budgets.quick_js_slots.1) == (i64::MAX as u64, 1);
         assert_eq!(held, lowered == 1, "{budgets:?}");
         assert_eq!(engine.load_context().mitm, own.mitm);
         let section = serde_json::json!({"limits": {"max-body-size": 8 << 20}});
@@ -334,7 +329,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
         })
         .await
         .unwrap();
-    engine.geo_update("ASN").unwrap();
+    engine.geo_update("ASN", None).await.unwrap();
     let (mut download, _) = tokio::time::timeout(Duration::from_secs(10), server.accept())
         .await
         .unwrap()
@@ -350,7 +345,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
         "the update was still running when shutdown returned"
     );
     engine.init_async(home_dir, 0).await.unwrap();
-    assert!(engine.geo_update("ASN").is_ok());
+    assert!(engine.geo_update("ASN", None).await.is_ok());
     engine.shutdown().await;
 }
 

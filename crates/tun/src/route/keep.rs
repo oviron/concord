@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::{FutureExt, StreamExt};
 use tokio::time::Instant;
 
-use super::{Op, RouteBackend, RouteSession, RulePriority, Step};
+use super::{Op, RouteSession, RulePriority, Step};
 
 const SETTLE: Duration = Duration::from_millis(250);
 const RESTORE_EVERY: Duration = Duration::from_secs(5);
@@ -35,7 +35,7 @@ fn kept_priority(step: &Step) -> Option<u32> {
     }
 }
 
-impl<B: RouteBackend> RouteSession<B> {
+impl RouteSession {
     pub(super) fn watch_rules(&mut self) {
         let priorities: Vec<u32> = self.plan.steps.iter().filter_map(kept_priority).collect();
         if priorities.is_empty() {
@@ -94,7 +94,7 @@ mod tests {
     use futures_util::stream::{self, BoxStream};
     use tokio::sync::mpsc;
 
-    use super::super::{Family, Plan, RuleAction, RuleSpec};
+    use super::super::{Family, Plan, RouteBackend, RuleAction, RuleSpec};
     use super::*;
 
     /// A host's policy rules, by description, with every rule asked of it and when.
@@ -165,7 +165,7 @@ mod tests {
         "rule 9001 V4 Table(2022)",
     ];
 
-    async fn installed(host: &Host) -> RouteSession<Host> {
+    async fn installed(host: &Host) -> RouteSession {
         let rule = |priority| {
             let action = RuleAction::Table(2022);
             Step::Rule(RuleSpec::new(Family::V4, priority, action))
@@ -181,14 +181,14 @@ mod tests {
             ],
             ..Plan::default()
         };
-        let mut session = RouteSession::new(host.clone(), plan);
+        let mut session = RouteSession::new(Box::new(host.clone()), plan);
         session.install(None).await.unwrap();
         lock(&host.rules).remove("rp_filter on tun0");
         lock(&host.asked).clear();
         session
     }
 
-    async fn kept_for(session: &mut RouteSession<Host>, time: Duration) {
+    async fn kept_for(session: &mut RouteSession, time: Duration) {
         let kept = tokio::time::timeout(time, session.keep_rules()).await;
         assert!(kept.is_err());
     }

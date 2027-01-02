@@ -18,7 +18,7 @@ use crate::quic::{InboxSlot, datagram_error};
 /// Hands the datagrams of one connection to the session they belong to.
 #[derive(Default)]
 pub(super) struct Hub {
-    sessions: Sessions<Address>,
+    sessions: Sessions,
 }
 
 impl Hub {
@@ -44,7 +44,7 @@ impl DatagramHub for Hub {
             addr: Some(Address::new(message.host, message.port)),
             data: datagram.slice_ref(message.data),
         };
-        self.sessions.deliver(message.session, part, Some);
+        self.sessions.deliver(message.session, part);
     }
 }
 

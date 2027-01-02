@@ -201,7 +201,7 @@ async fn udp_streams_carry_their_flags() {
         let dns = Address::new("8.8.8.8", 53);
         let mut udp = h
             .client
-            .connect_udp(&dns, &Default::default())
+            .request(MuxStreamKind::Udp, &dns, &Default::default())
             .await
             .unwrap();
         udp.write_all(&[0, 1, b'q']).await.unwrap();

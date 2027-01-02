@@ -85,28 +85,36 @@ impl PlatformHost for CHost {
 
 static CORE: Process<Core<CHost>> = Process::new();
 
-/// Starts the core, once per process; later calls only report whether it runs. `on_thread_start`,
-/// when set, runs with `context` on every runtime thread before that thread does any work, which is
-/// where a JVM host attaches it. Returns 0 when the core runs, -1 when it could not start.
+type OnThread = unsafe extern "C" fn(context: *mut c_void);
+
+/// Starts the core, once per process; later calls only report whether it runs. `on_thread_start` and
+/// `on_thread_stop`, when set, run with `context` on every runtime thread, before its first work and
+/// after its last, which is where a JVM host attaches and detaches it. Returns 0 when the core runs,
+/// -1 when it could not start.
 ///
 /// # Safety
-/// `on_thread_start` must be safe to call from any thread with `context` for the life of the process.
+/// Both callbacks must be safe to call from any thread with `context` for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn concord_start(
-    on_thread_start: Option<unsafe extern "C" fn(context: *mut c_void)>,
+    on_thread_start: Option<OnThread>,
+    on_thread_stop: Option<OnThread>,
     context: *mut c_void,
 ) -> i32 {
-    let hook = on_thread_start.map(|hook| {
-        // SAFETY: forwarded from this function's contract.
-        let context = unsafe { HostContext::new(context, None) };
-        // SAFETY: as above.
-        Arc::new(move || unsafe { hook(context.get()) }) as ThreadHook
-    });
+    let hook = |callback: Option<OnThread>| {
+        callback.map(|callback| {
+            // SAFETY: forwarded from this function's contract.
+            let context = unsafe { HostContext::new(context, None) };
+            // SAFETY: as above.
+            Arc::new(move || unsafe { callback(context.get()) }) as ThreadHook
+        })
+    };
     let log = Log {
         info: logcat::info,
         error: logcat::error,
     };
-    if CORE.start(log, || Core::new(hook)) {
+    if CORE.start(log, || {
+        Core::new(hook(on_thread_start), hook(on_thread_stop))
+    }) {
         0
     } else {
         -1

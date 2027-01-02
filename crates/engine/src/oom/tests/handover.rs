@@ -35,14 +35,14 @@ async fn late_sample_after_stop_or_reload_cannot_overwrite_or_close() {
             sampled_again: tokio::sync::Notify::new(),
         });
         let (watchdog, tracker) = fx.watchdog(source);
-        watchdog.apply(Some(limit(100 * MIB)));
+        watchdog.apply(limit(100 * MIB), true);
         tokio::time::timeout(PATIENCE, entered_rx)
             .await
             .unwrap()
             .unwrap();
 
         if reload {
-            watchdog.apply(None);
+            watchdog.apply(WatchdogConfig::default(), true);
         } else {
             watchdog.stop();
         }
@@ -73,7 +73,7 @@ async fn a_claimed_lifetime_rejects_a_late_sample_before_the_token_is_cancelled(
         sampled_again: tokio::sync::Notify::new(),
     });
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.apply(Some(limit(100 * MIB)));
+    watchdog.apply(limit(100 * MIB), true);
     tokio::time::timeout(PATIENCE, entered_rx)
         .await
         .unwrap()
@@ -110,10 +110,10 @@ async fn a_reload_keeps_a_watchdog_of_the_same_config_and_withdraws_a_replaced_o
     let fx = EngineFixture::new_async().await;
     let source = ControllableSource::new(false, sample(91 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.apply(Some(limit(100 * MIB)));
+    watchdog.apply(limit(100 * MIB), true);
     wait_for_pressure(MemoryPressure::Warning).await;
 
-    let same = watchdog.prepare(Some(limit(100 * MIB)));
+    let same = watchdog.prepare(limit(100 * MIB), true);
     watchdog.retire(&same);
     assert_eq!(
         concord_common::pressure::memory_pressure(),
@@ -122,7 +122,7 @@ async fn a_reload_keeps_a_watchdog_of_the_same_config_and_withdraws_a_replaced_o
     watchdog.start(same);
 
     let replacement = limit(200 * MIB);
-    let plan = watchdog.prepare(Some(replacement));
+    let plan = watchdog.prepare(replacement, true);
     watchdog.retire(&plan);
     assert_eq!(watchdog.active_config(), None);
     assert_eq!(

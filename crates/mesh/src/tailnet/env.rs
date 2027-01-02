@@ -10,9 +10,10 @@ use async_trait::async_trait;
 use concord_common::mesh::TAILSCALE;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, PacketSession, SockOpts,
+    Address, BoxStream, CoreError, DialCx, DialEnv, Initiator, IpVersion, LookupIps, PacketSession,
+    SockOpts,
 };
-use concord_net::Sockets;
+use concord_net::{Sockets, dial_found};
 use concord_proxy::stack::{Congestion, SessionTunnel, StackSession};
 use concord_tailscale::{DeviceDns, Env};
 use concord_tls::TrustStore;
@@ -84,30 +85,28 @@ impl NodeEnv {
     }
 
     async fn dial_direct(&self, host: &str, port: u16, family: IpVersion) -> io::Result<BoxStream> {
-        let env = self.gen_env.env.load_full();
-        let opts = self.opts();
-        let mut failed = None;
-        for ip in self.resolve(host, family).await? {
-            let connect = env
-                .sockets
-                .connect_endpoint(SocketAddr::new(ip, port), &opts);
-            match timeout(OPEN_TIMEOUT, connect).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(err)) => {
-                    failed.get_or_insert(err);
-                }
-                Err(elapsed) => {
-                    failed.get_or_insert(elapsed.into());
-                }
-            }
-        }
-        Err(failed.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
+        let found = self.resolve(host, family).await?;
+        // The profile's `ipv6` is for the connections it carries, not for the node's own.
+        let env = DialEnv {
+            ipv6: true,
+            ..DialEnv::clone(&self.gen_env.env.load())
+        };
+        let (opts, sockets) = (self.opts(), &env.sockets);
+        let connect = |to| {
+            let connect = timeout(OPEN_TIMEOUT, sockets.connect_endpoint(to, &opts));
+            async move { connect.await? }
+        };
+        let cx = DialCx::new(&env, Initiator::Proxy, None);
+        dial_found(&cx, found, &Address::new(host, port), family, connect).await
     }
 
     /// Control and relay hosts resolve as a proxy server's do.
-    async fn resolve(&self, host: &str, family: IpVersion) -> io::Result<Vec<IpAddr>> {
+    async fn resolve(&self, host: &str, family: IpVersion) -> io::Result<LookupIps> {
         if let Some(ip) = Address::new(host, 0).ip() {
-            return Ok(vec![ip]);
+            return Ok(LookupIps {
+                v4: vec![ip],
+                v6: Vec::new(),
+            });
         }
         // An address with a zone, which a resolver would only be asked for in vain.
         if host.contains('%') {
@@ -119,7 +118,7 @@ impl NodeEnv {
         if found.is_empty() {
             return Err(CoreError::IpNotFound(host.to_string()).into());
         }
-        Ok(found.v4.into_iter().chain(found.v6).collect())
+        Ok(found)
     }
 }
 
@@ -159,7 +158,8 @@ impl Env for NodeEnv {
     }
 
     async fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        self.resolve(host, IpVersion::Dual).await
+        let found = self.resolve(host, IpVersion::Dual).await?;
+        Ok(found.v4.into_iter().chain(found.v6).collect())
     }
 
     async fn dial_tailnet(&self, to: SocketAddr) -> io::Result<BoxStream> {
@@ -235,7 +235,7 @@ impl SessionTunnel for ByAddress {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use concord_common::{DialEnv, HostResolver, LookupIps, NodeDialer, SocketFactory};
+    use concord_common::{HostResolver, NodeDialer, SocketFactory};
     use tokio::net::TcpStream;
 
     use super::*;
@@ -267,6 +267,7 @@ mod tests {
             let (v4, v6) = match host {
                 "slow.test" => (v4(&[3, 2]), Vec::new()),
                 "hung.test" => (v4(&[4, 2]), Vec::new()),
+                "apart.test" => (v4(&[4]), vec!["2001:db8::2".parse().unwrap()]),
                 "dual.test" => (v4(&[2]), vec!["2001:db8::2".parse().unwrap()]),
                 "missing.test" => (Vec::new(), Vec::new()),
                 _ => (v4(&[1, 2]), Vec::new()),
@@ -463,6 +464,18 @@ mod tests {
         let env = env(None, &device, &hop);
         assert!(env.dial("slow.test", 443, IpVersion::Dual).await.is_ok());
         assert_eq!(*lock(&device.connects), ["192.0.2.3:443".parse().unwrap()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ipv6_is_dialed_soon_after_an_ipv4_that_does_not_answer() {
+        let (device, hop) = (Arc::default(), Arc::default());
+        let env = env(None, &device, &hop);
+        let mut without = DialEnv::clone(&env.gen_env.env.load());
+        without.ipv6 = false;
+        env.gen_env.swap(&without);
+        let started = Instant::now();
+        assert!(env.dial("apart.test", 443, IpVersion::Dual).await.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

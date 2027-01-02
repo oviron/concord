@@ -149,11 +149,12 @@ pub(crate) fn exclude_set(family: Family) -> &'static str {
 pub(crate) fn ranges_of(set: &IpCidrSet, family: Family) -> Vec<(u128, u128)> {
     match family {
         Family::V4 => set
-            .v4_ranges()
+            .ranges()
+            .v4
             .iter()
-            .map(|&(start, end)| (u128::from(start), u128::from(end)))
+            .map(|&[start, end]| (u128::from(start), u128::from(end)))
             .collect(),
-        Family::V6 => set.v6_ranges().to_vec(),
+        Family::V6 => set.ranges().v6.iter().map(|&range| range.into()).collect(),
     }
 }
 
@@ -683,7 +684,7 @@ mod tests {
     fn excluding() -> AddressSets {
         AddressSets {
             include: None,
-            exclude: Some(IpCidrSet::from_ranges(vec![(10, 20)], vec![])),
+            exclude: Some(IpCidrSet::from_ranges(vec![[10, 20]], vec![])),
         }
     }
 

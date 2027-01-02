@@ -1,10 +1,12 @@
 //! A new-syntax script line (Script/script_v2): a trigger, `script(path[, argument])`, and
 //! `with` options.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use super::lexer::{Part, Token};
-use super::{Cursor, Refusal, Scope, condition, unreadable};
+use super::{Cursor, Out, Refusal, Scope, condition, unreadable};
 use crate::mitm::script::{EVENT_NETWORK_CHANGED, is_timeout};
 use crate::mitm::{HeadConditionsDef, ScriptBodyMode, ScriptDef, ScriptKind};
 
@@ -12,7 +14,7 @@ use crate::mitm::{HeadConditionsDef, ScriptBodyMode, ScriptDef, ScriptKind};
 pub(super) fn read(
     cursor: &mut Cursor,
     scope: &mut Scope<'_>,
-) -> Result<Option<ScriptDef>, Refusal> {
+) -> Result<Option<Vec<Out>>, Refusal> {
     let Some(Token::Word(trigger)) = cursor.next() else {
         return Err(unreadable("expected a trigger"));
     };
@@ -73,20 +75,26 @@ pub(super) fn read(
             Some(token @ (Token::Template(_) | Token::Raw(_))) => {
                 Value::String(scope.string(&token)?)
             }
-            _ => return Err(unreadable("a script argument is a string or an object")),
+            _ => {
+                return Err(unreadable(
+                    "a script argument is a string or an object of ${name}s",
+                ));
+            }
         });
     }
     cursor.expect(")")?;
     let http = !def.kind.is_task();
-    // Loon's defaults (its script docs, on the fields a script takes).
-    def.timeout = Some(if http { 20.0 } else { 300.0 });
-    if cursor.word("with") && !options(cursor, scope, &mut def, http)? {
+    let mut left_out = Vec::new();
+    if cursor.word("with") && !options(cursor, scope, &mut def, http, &mut left_out)? {
         return Ok(None);
     }
     if !cursor.done() {
         return Err(unreadable("unexpected text after the script"));
     }
-    Ok(Some(def.named()))
+    def.set_loon_defaults();
+    let mut out = vec![Out::Script(def.named())];
+    out.extend(left_out.into_iter().map(Out::Without));
+    Ok(Some(out))
 }
 
 fn fixed(parts: &[Part]) -> Result<String, Refusal> {
@@ -110,14 +118,23 @@ fn object(scope: &Scope<'_>, names: &[String]) -> Result<Value, Refusal> {
     Ok(Value::Object(object))
 }
 
+/// Whether an option, in either syntax's spelling, may turn the script off or ask for the body.
+fn decides(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().replace('-', "_").as_str(),
+        "enable" | "enabled" | "requires_body" | "binary_body_mode"
+    )
+}
+
 /// The `with` options; `false` when `enable` turns the script off.
 fn options(
     cursor: &mut Cursor,
     scope: &Scope<'_>,
     def: &mut ScriptDef,
     http: bool,
+    left_out: &mut Vec<Refusal>,
 ) -> Result<bool, Refusal> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     let mut enable = true;
     loop {
         let Some(Token::Word(key)) = cursor.next() else {
@@ -127,7 +144,7 @@ fn options(
         let value = cursor
             .next()
             .ok_or_else(|| unreadable(format!("{key} needs a value")))?;
-        if seen.contains(&key) {
+        if !seen.insert(key.clone()) {
             return Err(unreadable(format!("{key} is given twice")));
         }
         match key.as_str() {
@@ -139,11 +156,10 @@ fn options(
             "img_url" => {
                 literal(&value)?;
             }
-            "timeout" => {
-                if let Some(seconds) = timeout(scope, &value)? {
-                    def.timeout = Some(seconds);
-                }
-            }
+            "timeout" => match timeout(scope, &value) {
+                Ok(seconds) => def.timeout = seconds,
+                Err(refusal) => left_out.push(refusal),
+            },
             "requires_body" | "binary_body_mode" if http => {
                 let on = match &value {
                     Token::Word(word) if word == "true" || word == "false" => word == "true",
@@ -155,9 +171,14 @@ fn options(
                     def.body_mode = ScriptBodyMode::binary_if(on);
                 }
             }
-            _ => return Err(unreadable(format!("unknown option {key}"))),
+            _ => {
+                let refusal = unreadable(format!("unknown option {key}"));
+                if decides(&key) {
+                    return Err(refusal);
+                }
+                left_out.push(refusal);
+            }
         }
-        seen.push(key);
         if !cursor.symbol(",") {
             return Ok(enable);
         }

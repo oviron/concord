@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use concord_common::dial::{DnsHop, THROUGH};
 use concord_common::mesh::{MeshClaims, policy_for};
 use concord_common::{
-    Address, BoxStream, CoreError, Initiator, PacketSession, SockOpts, SocketFactory, Tasks,
-    recv_packet, send_slice,
+    Address, BoxStream, CoreError, FlowProtocol, Initiator, PacketSession, SockOpts, SocketFactory,
+    Tasks, recv_packet, send_slice,
 };
 use concord_quic::SessionSocket;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
@@ -31,7 +31,8 @@ pub trait UpstreamTunnel: Send + Sync {
     /// The dialer of one query, which takes it before anything it waits for. The dialer keeps
     /// what the query is routed with, so a config that takes over while the query waits
     /// neither ends it nor routes it.
-    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer>;
+    /// `carries` is what the query goes over, for the rules that ask.
+    fn begin(self: Arc<Self>, carries: FlowProtocol) -> Arc<dyn UpstreamDialer>;
 }
 
 /// Reaches an upstream through the tunnel, over its outbound table and rules.
@@ -301,11 +302,12 @@ impl Connector {
     }
 
     /// The query's dialer through the tunnel, if any of its sockets can go that way.
-    fn dialer(&self) -> Dialer {
+    fn dialer(&self, carries: FlowProtocol) -> Dialer {
         if matches!(self.via, Via::Direct) && self.shared.mesh.is_none() {
             return None;
         }
-        self.shared.dialer.upgrade().map(UpstreamTunnel::begin)
+        let tunnel = self.shared.dialer.upgrade()?;
+        Some(tunnel.begin(carries))
     }
 
     fn opts(&self) -> SockOpts {
@@ -347,9 +349,15 @@ impl Connector {
         )
     }
 
-    pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
+    pub(crate) async fn tcp(
+        &self,
+        host: &str,
+        port: u16,
+        carries: FlowProtocol,
+        cx: Cx,
+    ) -> io::Result<BoxStream> {
         let server = Address::new(host, port);
-        self.tcp_with(&server, cx, std::convert::identity, |_| None)
+        self.tcp_with(&server, carries, cx, std::convert::identity, |_| None)
             .await
     }
 
@@ -358,7 +366,7 @@ impl Connector {
         server: &Address,
         cx: Cx,
     ) -> io::Result<Opened<BoxStream>> {
-        self.tcp_with(server, cx, Opened::Link, |peer| {
+        self.tcp_with(server, FlowProtocol::Dns, cx, Opened::Link, |peer| {
             self.local(peer, cx).map(|r| r.map(Opened::Local))
         })
         .await
@@ -385,11 +393,12 @@ impl Connector {
     async fn tcp_with<T>(
         &self,
         server: &Address,
+        carries: FlowProtocol,
         cx: Cx,
         link: fn(BoxStream) -> T,
         local: impl Fn(SocketAddr) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
-        let dialer = self.dialer();
+        let dialer = self.dialer(carries);
         let lookup = self.bootstrap_lookup(cx);
         if let Some((dialer, name)) = self.tunnel(&dialer, None)? {
             return via_outbound(&name, dialer.connect(&name, server, &lookup))
@@ -431,9 +440,10 @@ impl Connector {
         &self,
         host: &str,
         port: u16,
+        carries: FlowProtocol,
         cx: Cx,
     ) -> io::Result<(Arc<dyn AsyncUdpSocket>, SocketAddr)> {
-        let dialer = self.dialer();
+        let dialer = self.dialer(carries);
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
@@ -448,7 +458,7 @@ impl Connector {
     }
 
     pub(crate) async fn udp(&self, server: &Address, cx: Cx) -> io::Result<Opened<UdpLink>> {
-        let dialer = self.dialer();
+        let dialer = self.dialer(FlowProtocol::Other);
         let peers = self.peers(server, cx).await?;
         let peer = *peers
             .first()

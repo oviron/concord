@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{BoxStream, FlowKey, Tasks, UdpPayload, UdpReply};
+use concord_netstack::icmp::build_port_unreachable;
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, L4Checksum, Parsed, TcpHeader, TcpOptions, build_udp, emit_tcp,
     parse_packet, parse_tcp,
@@ -241,4 +242,21 @@ async fn an_address_left_by_a_refused_handoff_is_released_on_time() {
             assert_eq!(rig.woken_within(TEN_MINUTES).await, NEVER);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_icmp_error_goes_to_the_queue_that_has_its_connection() {
+    let queues = Arc::new(Queues::new(2));
+    let mut rig = Rig::new(multi(&queues, 1), false);
+    let client = "10.0.0.2:5000".parse().unwrap();
+    let server = "192.0.2.1:443".parse().unwrap();
+    assert_eq!(queues.claim((server, client), 0), 0);
+    let sent = segment((server, client), 100, 101, FLAG_ACK);
+    let mut error = vec![0; 128];
+    let len = build_port_unreachable(&mut error, &sent).unwrap();
+    error.truncate(len);
+
+    rig.receive(error.clone());
+
+    assert_eq!(queues.take(0).packets, [error]);
 }

@@ -9,8 +9,8 @@ use tokio::sync::Notify;
 use concord_config::net::IpCidr;
 
 use crate::DnsError;
-use crate::lru::LruCache;
 use crate::trie::ascii_lowercase;
+use concord_common::lru::LruCache;
 
 pub(crate) const STORE_SIZE: usize = 1000;
 /// mihomo's cache file keeps every address of the range; a v6 range is too wide to

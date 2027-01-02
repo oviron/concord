@@ -390,3 +390,36 @@ async fn a_download_its_writer_adopted_does_not_allocate() {
     assert_eq!(allocs, 0, "{COUNTED} datagrams, {bytes} bytes counted");
     session.close();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn datagrams_waiting_for_an_admitted_port_keep_only_their_own_bytes() {
+    const WAITING: usize = 100;
+    let (tunnel, _inner) = inner();
+    tunnel.set_status(TunnelStatus::Running);
+    let assoc = tunnel.open_udp_assoc_fixed().unwrap();
+    let inbound = InboundInfo::new(InboundKind::Tailscale);
+    let reply: Arc<dyn UdpReply> = Arc::new(Tally::default());
+    let send = || {
+        let flow = UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([127, 0, 0, 1], 9))),
+            dscp: 0,
+        };
+        assoc.handle(flow, UdpPayload::Borrowed(b"waits"), &reply);
+    };
+    send();
+    // Nothing is awaited from here, so the flow's task takes none of them.
+    start();
+    for _ in 0..WAITING {
+        send();
+    }
+    let (allocs, bytes) = stop();
+
+    assert!(allocs >= WAITING, "only {allocs} allocations");
+    assert!(
+        bytes < PacketBuf::CAPACITY,
+        "{WAITING} waiting datagrams took {bytes} bytes"
+    );
+}

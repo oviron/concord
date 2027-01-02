@@ -304,6 +304,8 @@ pub enum Wire {
     H1,
     H2,
     Plain,
+    /// Plain HTTP sent to the proxy as an absolute URI, with this `Proxy-Connection`.
+    Forward(&'static str),
 }
 
 enum Sender {
@@ -316,16 +318,21 @@ pub struct Session {
     sender: Sender,
     path: String,
     host: String,
+    proxy_connection: Option<&'static str>,
     /// Whether the core answered the handshake with a certificate of its own; `None` over plain HTTP.
     pub decrypted: Option<bool>,
 }
 
 pub async fn open(ctx: &Ctx, wire: Wire) -> io::Result<Session> {
     let port = match wire {
-        Wire::Plain => ctx.ports.http,
+        Wire::Plain | Wire::Forward(_) => ctx.ports.http,
         Wire::H1 | Wire::H2 => ctx.ports.https,
     };
-    let stream = socks::connect(ctx.entry, SocketAddr::new(ctx.origin, port)).await?;
+    let target = SocketAddr::new(ctx.origin, port);
+    if let Wire::Forward(proxy_connection) = wire {
+        return forwarded(ctx.entry, target, proxy_connection).await;
+    }
+    let stream = socks::connect(ctx.entry, target).await?;
     let host = format!("{HOST}:{port}");
     let clients = ctx.tls.as_ref();
     let missing = || io::Error::other("the origin gave no CA");
@@ -336,6 +343,7 @@ pub async fn open(ctx: &Ctx, wire: Wire) -> io::Result<Session> {
             path: "/rr".into(),
             // The core sends plain HTTP where its Host names, and the bench name resolves nowhere.
             host: format!("{}:{port}", ctx.origin),
+            proxy_connection: None,
             decrypted: None,
         });
     }
@@ -362,7 +370,22 @@ pub async fn open(ctx: &Ctx, wire: Wire) -> io::Result<Session> {
         sender,
         path,
         host,
+        proxy_connection: None,
         decrypted,
+    })
+}
+
+async fn forwarded(
+    entry: socks::Entry,
+    target: SocketAddr,
+    proxy_connection: &'static str,
+) -> io::Result<Session> {
+    Ok(Session {
+        sender: h1(socks::http_proxy(entry).await?).await?,
+        path: format!("http://{target}/rr"),
+        host: target.to_string(),
+        proxy_connection: Some(proxy_connection),
+        decrypted: None,
     })
 }
 
@@ -388,11 +411,18 @@ where
 }
 
 impl Session {
-    /// A 64-byte POST and its 64-byte answer.
     pub async fn exchange(&mut self) -> io::Result<()> {
-        let request = Request::post(self.path.as_str())
+        let path = self.path.as_str();
+        let (request, body) = match self.proxy_connection {
+            Some(value) => (
+                Request::get(path).header("proxy-connection", value),
+                Bytes::new(),
+            ),
+            None => (Request::post(path), Bytes::from_static(&BODY)),
+        };
+        let request = request
             .header(hyper::header::HOST, self.host.as_str())
-            .body(Full::new(Bytes::from_static(&BODY)))
+            .body(Full::new(body))
             .map_err(io::Error::other)?;
         let response = match &mut self.sender {
             Sender::H1(sender) => {
@@ -514,11 +544,10 @@ pub async fn rr(ctx: &Ctx, wire: Wire) -> Result<Metrics, String> {
     Ok(m)
 }
 
-/// A new TLS connection, one exchange, close: handshake, leaf certificate and session setup.
-pub async fn crr_once(ctx: Ctx) -> Result<u64, String> {
+pub async fn crr_once(ctx: Ctx, wire: Wire) -> Result<u64, String> {
     let started = Instant::now();
     let work = async {
-        let mut session = open(&ctx, Wire::H1).await?;
+        let mut session = open(&ctx, wire).await?;
         session.exchange().await
     };
     match tokio::time::timeout(Duration::from_secs(5), work).await {

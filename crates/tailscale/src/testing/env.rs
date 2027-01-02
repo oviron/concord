@@ -29,12 +29,14 @@ enum Block {
 struct Inner {
     hosts: BTreeMap<String, Vec<IpAddr>>,
     blocked: BTreeMap<String, Block>,
+    moved: BTreeMap<String, SocketAddr>,
     dialed: Vec<(String, u16)>,
     dial_tailnet: Option<Hook<SocketAddr, BoxStream>>,
     udp_tailnet: Option<Hook<(), Arc<dyn PacketSession>>>,
     device_dns: Option<DeviceDns>,
     router: Option<(Ipv4Addr, Ipv4Addr)>,
     no_udp: bool,
+    udp_port: u16,
 }
 
 pub struct TestEnv {
@@ -74,6 +76,13 @@ impl TestEnv {
     pub fn set_host(&self, host: &str, addresses: &[IpAddr]) {
         self.inner.send_modify(|inner| {
             inner.hosts.insert(host.to_owned(), addresses.to_vec());
+        });
+    }
+
+    /// Dials of `host`, whatever the port, reach `to`.
+    pub fn redirect(&self, host: &str, to: SocketAddr) {
+        self.inner.send_modify(|inner| {
+            inner.moved.insert(host.to_owned(), to);
         });
     }
 
@@ -132,6 +141,11 @@ impl TestEnv {
     /// No UDP socket can be opened from now on.
     pub fn refuse_udp(&self) {
         self.inner.send_modify(|inner| inner.no_udp = true);
+    }
+
+    /// The port of the IPv4 socket bound last.
+    pub fn udp_port(&self) -> u16 {
+        self.inner.borrow().udp_port
     }
 
     /// Unset, the device has none.
@@ -195,6 +209,10 @@ impl Env for TestEnv {
     async fn dial(&self, host: &str, port: u16, family: IpVersion) -> io::Result<BoxStream> {
         self.inner
             .send_modify(|inner| inner.dialed.push((host.to_owned(), port)));
+        let moved = self.inner.borrow().moved.get(host).copied();
+        if let Some(to) = moved {
+            return Ok(Box::new(connect(to).await?));
+        }
         let mut found = self.addresses(host)?;
         found.retain(|ip| match family {
             IpVersion::Ipv4 => ip.is_ipv4(),
@@ -234,7 +252,12 @@ impl Env for TestEnv {
         } else {
             IpAddr::from(Ipv4Addr::LOCALHOST)
         };
-        bind(SocketAddr::new(ip, port)).await
+        let socket = bind(SocketAddr::new(ip, port)).await?;
+        if !v6 {
+            let port = socket.local_addr()?.port();
+            self.inner.send_modify(|inner| inner.udp_port = port);
+        }
+        Ok(socket)
     }
 
     fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
